@@ -1,0 +1,18 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/shared" },
+    { "path": "./packages/logging" },
+    { "path": "./packages/security" },
+    { "path": "./packages/database" },
+    { "path": "./packages/process-manager" },
+    { "path": "./packages/git-provider" },
+    { "path": "./packages/runtime-manager" },
+    { "path": "./packages/build-engine" },
+    { "path": "./packages/deployment-engine" },
+    { "path": "./packages/ingress-manager" },
+    { "path": "./packages/domain-manager" },
+    { "path": "./packages/certificate-manager" },
+    { "path": "./apps/server" }
+  ]
+}

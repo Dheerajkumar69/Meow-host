@@ -1,0 +1,25 @@
+{
+  "name": "meowdeploy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "No-sudo, no-Docker self-hosted application deployment platform",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "clean": "tsc -b --clean tsconfig.json",
+    "typecheck": "tsc -b tsconfig.json --noEmit",
+    "test": "node --test packages/*/dist/**/*.test.js apps/*/dist/**/*.test.js",
+    "start:server": "node apps/server/dist/main.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "@meowdeploy/process-manager",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "meowdeploy-agent": "./dist/agent-main.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@meowdeploy/database": "0.1.0",
+    "@meowdeploy/logging": "0.1.0",
+    "@meowdeploy/security": "0.1.0",
+    "@meowdeploy/shared": "0.1.0",
+    "zod": "^4.6.7"
+  }
+}

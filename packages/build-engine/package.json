@@ -1,0 +1,20 @@
+{
+  "name": "@meowdeploy/build-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@meowdeploy/logging": "0.1.0",
+    "@meowdeploy/runtime-manager": "0.1.0",
+    "@meowdeploy/security": "0.1.0",
+    "@meowdeploy/shared": "0.1.0"
+  }
+}

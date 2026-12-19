@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "./dist",
+    "rootDir": "./src"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    { "path": "../shared" },
+    { "path": "../logging" },
+    { "path": "../security" },
+    { "path": "../database" },
+    { "path": "../process-manager" },
+    { "path": "../git-provider" },
+    { "path": "../runtime-manager" },
+    { "path": "../build-engine" }
+  ]
+}
