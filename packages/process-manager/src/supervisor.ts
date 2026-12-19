@@ -49,7 +49,7 @@ export interface ManagedProcessSpec {
   host?: string;
   port?: number;
   allocatePort?: boolean;
-  portPurpose?: 'app' | 'candidate' | 'service';
+  portPurpose?: 'app' | 'candidate' | 'preview' | 'service';
   healthCheck?: Partial<HealthCheckConfig>;
   healthCheckCommand?: string[];
   restartPolicy?: RestartPolicy;
@@ -174,6 +174,8 @@ export interface ProcessSupervisorOptions {
   logger: Logger;
   eventBus?: TypedEventBus<PlatformEventMap>;
   defaultGracefulTimeoutMs?: number;
+  /** Optional mapper returning the supervisor slot key (e.g. `preview:<appId>:<pr>`) for recovered processes. */
+  resolveSlotKey?: (record: { applicationId: string; deploymentId: string | null }) => string;
 }
 
 export class ProcessSupervisor {
@@ -182,6 +184,9 @@ export class ProcessSupervisor {
   private readonly logger: Logger;
   private readonly eventBus: TypedEventBus<PlatformEventMap> | undefined;
   private readonly defaultGracefulTimeoutMs: number;
+  private readonly resolveSlotKey:
+    | ((record: { applicationId: string; deploymentId: string | null }) => string)
+    | undefined;
 
   private readonly entries = new Map<string, ManagedEntry>();
   private readonly appLocks = new Map<string, Promise<unknown>>();
@@ -193,6 +198,7 @@ export class ProcessSupervisor {
     this.logger = options.logger.child('supervisor');
     this.eventBus = options.eventBus;
     this.defaultGracefulTimeoutMs = options.defaultGracefulTimeoutMs ?? 5_000;
+    this.resolveSlotKey = options.resolveSlotKey;
   }
 
   private async withAppLock<T>(appId: string, fn: () => Promise<T>): Promise<T> {
@@ -764,8 +770,15 @@ export class ProcessSupervisor {
     const livePorts = new Set<number>();
 
     for (const record of activeRecords) {
-      if (this.entries.has(record.applicationId)) {
-        const current = this.entries.get(record.applicationId)!;
+      const slotKey = this.resolveSlotKey
+        ? this.resolveSlotKey({
+            applicationId: record.applicationId,
+            deploymentId: record.deploymentId,
+          })
+        : record.applicationId;
+
+      if (this.entries.has(slotKey)) {
+        const current = this.entries.get(slotKey)!;
         if (current.internalPort !== null) livePorts.add(current.internalPort);
         continue;
       }
@@ -813,6 +826,7 @@ export class ProcessSupervisor {
 
       const spec: ManagedProcessSpec = {
         appId: record.applicationId,
+        processKey: slotKey,
         deploymentId: record.deploymentId,
         command: parsedCommand,
         cwd: process.cwd(),
@@ -827,7 +841,7 @@ export class ProcessSupervisor {
 
       const entry: ManagedEntry = {
         appId: record.applicationId,
-        slotKey: record.applicationId,
+        slotKey,
         processRecordId: record.id,
         spec,
         host: this.portAllocator.defaultHost,
@@ -853,7 +867,7 @@ export class ProcessSupervisor {
         stderrRemainder: '',
       };
 
-      this.entries.set(record.applicationId, entry);
+      this.entries.set(slotKey, entry);
       if (record.internalPort !== null) livePorts.add(record.internalPort);
       this.startHealthMonitor(entry);
 
@@ -865,14 +879,18 @@ export class ProcessSupervisor {
       });
       this.logger.info('recovery.adopted', {
         appId: record.applicationId,
+        slotKey,
         pid: record.pid,
         internalPort: record.internalPort,
       });
     }
 
+    const reconcilePurposes: ReadonlySet<'app' | 'candidate' | 'preview'> = this.resolveSlotKey
+      ? new Set(['app', 'candidate', 'preview'])
+      : new Set(['app', 'candidate']);
     const portsReleased = this.portAllocator.reconcileOrphanedPorts(
       livePorts,
-      new Set(['app', 'candidate']),
+      reconcilePurposes,
     );
 
     return { adopted, staleMarked, portsReleased };

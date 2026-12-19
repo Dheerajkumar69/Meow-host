@@ -17,6 +17,9 @@
     { "path": "../../packages/deployment-engine" },
     { "path": "../../packages/ingress-manager" },
     { "path": "../../packages/domain-manager" },
-    { "path": "../../packages/certificate-manager" }
+    { "path": "../../packages/certificate-manager" },
+    { "path": "../../packages/scheduler" },
+    { "path": "../../packages/monitoring" },
+    { "path": "../../packages/backup" }
   ]
 }

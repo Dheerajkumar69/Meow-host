@@ -1,3 +1,4 @@
+import type { BackupService, UpdateManager } from '@meowdeploy/backup';
 import type { BuildCacheManager } from '@meowdeploy/build-engine';
 import type { CertificateManager } from '@meowdeploy/certificate-manager';
 import type { DatabaseContext, PublicUser, SessionRecord } from '@meowdeploy/database';
@@ -5,14 +6,18 @@ import type { ReleaseInfo } from '@meowdeploy/deployment-engine';
 import type { DomainManager } from '@meowdeploy/domain-manager';
 import type { IngressProxyServer } from '@meowdeploy/ingress-manager';
 import type { LogEntry, Logger } from '@meowdeploy/logging';
+import type { MetricsCollector, NotificationDispatcher } from '@meowdeploy/monitoring';
 import type {
   AgentPingResponse,
   ManagedProcessStatus,
   StartupPersistenceReport,
 } from '@meowdeploy/process-manager';
 import type { RuntimeManager } from '@meowdeploy/runtime-manager';
-import type { KeyManager } from '@meowdeploy/security';
+import type { JobScheduler } from '@meowdeploy/scheduler';
+import type { DnsResolverFn, KeyManager } from '@meowdeploy/security';
 import type { PlatformConfig, PlatformEventMap, TypedEventBus } from '@meowdeploy/shared';
+import type { GitAutomationService } from './services/git-automation.js';
+import type { ServiceManager } from './services/service-manager.js';
 
 export const SERVER_VERSION = '0.1.0';
 
@@ -28,7 +33,13 @@ export interface DeploymentExecutorPort {
     environment: 'production' | 'preview' | 'development';
     branch?: string;
     commitSha?: string;
-    triggeredBy: string;
+    commitMessage?: string;
+    authorName?: string;
+    prNumber?: number;
+    previewTitle?: string;
+    previewHtmlUrl?: string;
+    triggeredBy: string | null;
+    sourceType?: 'git' | 'archive' | 'cli';
   }): Promise<{ deploymentId: string; releaseId: string; state: string }>;
   rollbackDeployment(input: {
     deploymentId: string;
@@ -43,6 +54,10 @@ export interface DeploymentExecutorPort {
     triggeredBy?: string | null,
   ): Promise<{ deploymentId: string; releaseId: string; state: string }>;
   listReleases?(applicationId: string): ReleaseInfo[];
+  cleanupPreview?(
+    applicationId: string,
+    prNumber: number,
+  ): Promise<{ cleaned: boolean; processStopped: boolean; releaseRemoved: boolean }>;
 }
 
 export interface SupervisorPort {
@@ -88,6 +103,26 @@ export interface CreateServerOptions {
   certificateManager?: CertificateManager;
   /** Optional callback invoked when domain/app/process changes require graceful ingress reload. */
   syncIngressRoutes?: () => Promise<void>;
+  /** Optional Part 11 Git automation service (commit status, preview domains/limits, reaper). */
+  gitAutomation?: GitAutomationService;
+  /** Optional Part 12 job scheduler. */
+  scheduler?: JobScheduler;
+  /** Optional Part 12 metrics collector. */
+  metricsCollector?: MetricsCollector;
+  /** Optional Part 12 notification dispatcher. */
+  notifications?: NotificationDispatcher;
+  /** Optional Part 12 user-space/external service manager. */
+  serviceManager?: ServiceManager;
+  /** Optional Part 13 backup/restore service. */
+  backupService?: BackupService;
+  /** Optional Part 13 safe update manager. */
+  updateManager?: UpdateManager;
+  /** Optional path to built dashboard SPA directory (`apps/dashboard/dist`). */
+  dashboardDistDir?: string;
+  /** Optional fetch implementation override for deterministic Git provider tests. */
+  gitFetchImpl?: typeof fetch;
+  /** Optional DNS resolver override for deterministic Git provider tests. */
+  gitDnsResolver?: DnsResolverFn;
   /** Override clock for deterministic testing. */
   now?: () => Date;
   /** Account lockout thresholds for failed logins. */
@@ -115,6 +150,16 @@ export interface ServerContext {
   domainManager: DomainManager | undefined;
   certificateManager: CertificateManager | undefined;
   syncIngressRoutes: (() => Promise<void>) | undefined;
+  gitAutomation: GitAutomationService | undefined;
+  scheduler: JobScheduler | undefined;
+  metricsCollector: MetricsCollector | undefined;
+  notifications: NotificationDispatcher | undefined;
+  serviceManager: ServiceManager | undefined;
+  backupService: BackupService | undefined;
+  updateManager: UpdateManager | undefined;
+  dashboardDistDir: string | undefined;
+  gitFetchImpl: typeof fetch | undefined;
+  gitDnsResolver: DnsResolverFn | undefined;
   now: () => Date;
   authLockout: AuthLockoutPolicy;
   wsSessionCheckIntervalMs: number;

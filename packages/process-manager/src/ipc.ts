@@ -20,7 +20,7 @@ export const ManagedProcessSpecSchema = z.object({
   host: z.string().min(1).max(128).optional(),
   port: z.number().int().min(1024).max(65535).optional(),
   allocatePort: z.boolean().optional(),
-  portPurpose: z.enum(['app', 'candidate', 'service']).optional(),
+  portPurpose: z.enum(['app', 'candidate', 'preview', 'service']).optional(),
   healthCheck: HealthCheckConfigSchema.partial().optional(),
   healthCheckCommand: z.array(z.string().min(1)).min(1).max(64).optional(),
   restartPolicy: RestartPolicySchema.optional(),

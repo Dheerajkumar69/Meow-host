@@ -37,7 +37,7 @@ describe('@meowdeploy/domain-manager', () => {
   it('validates bare hostnames, wildcards, and preview hostnames strictly', () => {
     assert.deepEqual(validateAndNormalizeHostname('App.Example.COM.'), {
       hostname: 'app.example.com',
-      baseDomain: 'example.com',
+      baseDomain: 'app.example.com',
       isWildcard: false,
     });
     assert.deepEqual(validateAndNormalizeHostname('*.example.com'), {
@@ -187,7 +187,11 @@ describe('@meowdeploy/domain-manager', () => {
         hostname: 'worker.example.com',
       });
 
-      // Preview domain creation & cleanup.
+      // Preview domain creation & isolated preview release routing.
+      const prevRelDir = path.join(staticPaths.releases, 'rel-pr-7');
+      fs.mkdirSync(prevRelDir, { recursive: true });
+      fs.writeFileSync(path.join(prevRelDir, 'index.html'), '<h1>PR 7</h1>');
+
       const prev = manager.createPreviewDomain({
         applicationId: webAppId(staticApp.id),
         prNumber: 7,
@@ -196,11 +200,28 @@ describe('@meowdeploy/domain-manager', () => {
       assert.equal(prev.environment, 'preview');
       assert.equal(prev.hostname, 'pr-7-web.preview.example.com');
 
+      // Without an active preview_deployments record, preview domain must NOT route to production.
+      const syncWithoutPreview = await manager.syncRoutes(true);
+      assert.equal(syncWithoutPreview.routeCount, 2);
+      assert.equal(dbContext.repos.domains.findById(prev.id)?.routingStatus, 'inactive');
+
+      // Once the isolated preview deployment is running, it routes to its own release dir.
+      dbContext.repos.previews.upsert({
+        applicationId: staticApp.id,
+        prNumber: 7,
+        branch: 'feat/pr-7',
+        releaseId: 'rel-pr-7',
+        domainId: prev.id,
+        hostname: prev.hostname,
+        status: 'running',
+      });
+
       const syncOn = await manager.syncRoutes(true);
       assert.equal(syncOn.routeCount, 3);
       assert.equal(syncOn.proxyRouteCount, 1);
       assert.equal(syncOn.staticRouteCount, 2);
       assert.equal(reloadedCount, 3);
+      assert.equal(dbContext.repos.domains.findById(prev.id)?.routingStatus, 'active');
 
       assert.equal(dbContext.repos.domains.findById(dApi.id)?.routingStatus, 'active');
       assert.equal(dbContext.repos.domains.findById(dWeb.id)?.routingStatus, 'active');

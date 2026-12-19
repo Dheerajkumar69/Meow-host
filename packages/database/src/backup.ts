@@ -2,9 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
-import { sha256Hex } from '@meowdeploy/security';
 import { assertPathWithinBase, PathSecurityError } from '@meowdeploy/shared';
 import { checkDatabaseIntegrity, openDatabase, type IntegrityCheckResult } from './connection.js';
+
+const HASH_CHUNK_BYTES = 64 * 1024;
 
 export interface VerifiedBackupResult {
   path: string;
@@ -21,20 +22,56 @@ export interface BackupVerificationReport extends IntegrityCheckResult {
   sha256: string;
 }
 
-function sha256File(filePath: string): string {
-  const data = fs.readFileSync(filePath);
-  return sha256Hex(data);
+/**
+ * Bounded-memory synchronous SHA-256 hash using a fixed 64 KiB read buffer.
+ */
+export function sha256File(filePath: string): string {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+    while (true) {
+      const bytesRead = fs.readSync(fd, buffer, 0, HASH_CHUNK_BYTES, null);
+      if (bytesRead === 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    return hash.digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Async streaming SHA-256 hash for large files and archives.
+ */
+export async function sha256FileStream(filePath: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath, { highWaterMark: HASH_CHUNK_BYTES });
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+function assertRegularNonSymlink(filePath: string, label: string): fs.Stats {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`${label} does not exist: ${resolved}`);
+  }
+  const lstat = fs.lstatSync(resolved);
+  if (lstat.isSymbolicLink()) {
+    throw new PathSecurityError(`Refusing to follow symlink for ${label}: ${resolved}`);
+  }
+  if (!lstat.isFile()) {
+    throw new Error(`${label} is not a regular file: ${resolved}`);
+  }
+  return lstat;
 }
 
 export function verifyBackupFile(backupPath: string): BackupVerificationReport {
   const resolved = path.resolve(backupPath);
-  if (!fs.existsSync(resolved)) {
-    throw new Error(`Backup file does not exist: ${resolved}`);
-  }
-  const stat = fs.statSync(resolved);
-  if (!stat.isFile()) {
-    throw new Error(`Backup path is not a regular file: ${resolved}`);
-  }
+  const stat = assertRegularNonSymlink(resolved, 'Backup file');
 
   let checkDb: DatabaseSync | null = null;
   try {
@@ -109,6 +146,13 @@ export function restoreDatabaseFromBackup(options: {
 } {
   const safeBackup = assertPathWithinBase(options.allowedBaseDir, options.backupPath);
   const safeTarget = assertPathWithinBase(options.allowedBaseDir, options.targetPath);
+  assertRegularNonSymlink(safeBackup, 'Backup file');
+  if (fs.existsSync(safeTarget)) {
+    const targetLstat = fs.lstatSync(safeTarget);
+    if (targetLstat.isSymbolicLink()) {
+      throw new PathSecurityError(`Refusing to overwrite symlinked database target: ${safeTarget}`);
+    }
+  }
 
   const report = verifyBackupFile(safeBackup);
   if (!report.ok) {
@@ -184,10 +228,11 @@ export function pruneBackups(backupDir: string, keepCount: number): string[] {
   const entries = fs
     .readdirSync(resolvedDir)
     .filter((name) => name.endsWith('.db') && !name.startsWith('.'))
-    .map((name) => {
+    .flatMap((name) => {
       const fullPath = assertPathWithinBase(resolvedDir, path.join(resolvedDir, name));
-      const stat = fs.statSync(fullPath);
-      return { fullPath, mtimeMs: stat.mtimeMs };
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) return [];
+      return [{ fullPath, mtimeMs: stat.mtimeMs }];
     })
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
 

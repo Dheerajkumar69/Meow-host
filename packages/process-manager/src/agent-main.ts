@@ -65,6 +65,15 @@ async function main(): Promise<void> {
     portAllocator,
     logger,
     eventBus,
+    resolveSlotKey(record) {
+      if (record.deploymentId) {
+        const preview = dbContext.repos.previews.findByDeploymentId(record.deploymentId);
+        if (preview?.processKey) {
+          return preview.processKey;
+        }
+      }
+      return record.applicationId;
+    },
   });
 
   const recovery = await supervisor.recover();

@@ -13,6 +13,10 @@
     { "path": "./packages/ingress-manager" },
     { "path": "./packages/domain-manager" },
     { "path": "./packages/certificate-manager" },
-    { "path": "./apps/server" }
+    { "path": "./packages/scheduler" },
+    { "path": "./packages/monitoring" },
+    { "path": "./packages/backup" },
+    { "path": "./apps/server" },
+    { "path": "./apps/cli" }
   ]
 }

@@ -35,6 +35,7 @@ import {
 import type {
   CancelDeploymentInput,
   DeploymentEngineOptions,
+  DeploymentStateHookPayload,
   RecoverySummary,
   ReleaseInfo,
   RollbackDeploymentInput,
@@ -46,10 +47,26 @@ interface QueuedJob {
   kind: 'deploy' | 'rollback';
   deploymentId: string;
   applicationId: string;
+  targetKey: string;
+  prNumber: number | null;
   input: TriggerDeploymentInput | RollbackDeploymentInput;
   controller: AbortController;
   done: Promise<void>;
   resolveDone: () => void;
+}
+
+function makeTargetKey(applicationId: string, prNumber: number | null | undefined): string {
+  return prNumber !== null && prNumber !== undefined
+    ? `preview:${applicationId}:${prNumber}`
+    : `app:${applicationId}`;
+}
+
+function makePreviewProcessKey(applicationId: string, prNumber: number): string {
+  return `preview:${applicationId}:${prNumber}`;
+}
+
+function isPreviewDeployment(dep: { environment: string; prNumber: number | null }): boolean {
+  return dep.environment === 'preview' && dep.prNumber !== null && dep.prNumber > 0;
 }
 
 class CancelledDeploymentError extends Error {
@@ -129,11 +146,17 @@ export class DeploymentEngine {
   private readonly onReleasePromoted:
     | ((appId: string, releaseId: string) => void | Promise<void>)
     | undefined;
+  private readonly onDeploymentStateChanged:
+    | ((payload: DeploymentStateHookPayload) => void | Promise<void>)
+    | undefined;
+  private readonly onPreviewChanged:
+    | ((appId: string, prNumber: number, status: string) => void | Promise<void>)
+    | undefined;
   private readonly now: () => Date;
 
   private readonly queue: QueuedJob[] = [];
   private readonly activeJobs = new Map<string, QueuedJob>();
-  private readonly activeAppIds = new Set<string>();
+  private readonly activeTargetKeys = new Set<string>();
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly jobPromises = new Map<string, Promise<void>>();
   private shuttingDown = false;
@@ -158,6 +181,8 @@ export class DeploymentEngine {
     this.healthCheckPollOverrideMs = options.healthCheckPollOverrideMs;
     this.candidateHealthTimeoutMs = options.candidateHealthTimeoutMs ?? 60_000;
     this.onReleasePromoted = options.onReleasePromoted;
+    this.onDeploymentStateChanged = options.onDeploymentStateChanged;
+    this.onPreviewChanged = options.onPreviewChanged;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -206,17 +231,76 @@ export class DeploymentEngine {
       ...(options.reason ? { reason: options.reason } : {}),
       timestamp: this.now().toISOString(),
     });
+    if (this.onDeploymentStateChanged) {
+      try {
+        const maybe = this.onDeploymentStateChanged({
+          deploymentId,
+          applicationId: appId,
+          state: toState,
+          environment: updated.environment,
+          commitSha: updated.commitSha,
+          branch: updated.branch,
+          prNumber: updated.prNumber,
+          errorMessage: updated.errorMessage,
+        });
+        if (maybe instanceof Promise) {
+          maybe.catch((err) => {
+            this.logger.warn('deployment.state_hook_failed', {
+              deploymentId,
+              message: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+      } catch (err) {
+        this.logger.warn('deployment.state_hook_failed', {
+          deploymentId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     return updated;
   }
 
-  private ensureAppNotDeploying(appId: string): void {
-    if (this.activeAppIds.has(appId)) {
-      throw new ConflictError(`Application '${appId}' already has an active deployment in progress.`);
+  private notifyPreviewChanged(appId: string, prNumber: number, status: string): void {
+    if (!this.onPreviewChanged) return;
+    try {
+      const maybe = this.onPreviewChanged(appId, prNumber, status);
+      if (maybe instanceof Promise) {
+        maybe.catch((err) => {
+          this.logger.warn('preview.changed_hook_failed', {
+            appId,
+            prNumber,
+            status,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    } catch (err) {
+      this.logger.warn('preview.changed_hook_failed', {
+        appId,
+        prNumber,
+        status,
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
-    const dbActive = this.dbContext.repos.deployments.findActiveForApplication(appId);
+  }
+
+  private ensureTargetNotDeploying(appId: string, prNumber: number | null): void {
+    const key = makeTargetKey(appId, prNumber);
+    if (this.activeTargetKeys.has(key)) {
+      const label = prNumber !== null ? `PR #${prNumber} preview of '${appId}'` : `Application '${appId}'`;
+      throw new ConflictError(`${label} already has an active deployment in progress.`);
+    }
+    const dbActive = this.dbContext.repos.deployments.findAllActive().find((dep) => {
+      if (dep.applicationId !== appId) return false;
+      return prNumber !== null
+        ? dep.environment === 'preview' && dep.prNumber === prNumber
+        : !(dep.environment === 'preview' && dep.prNumber !== null);
+    });
     if (dbActive) {
+      const label = prNumber !== null ? `PR #${prNumber} preview of '${appId}'` : `Application '${appId}'`;
       throw new ConflictError(
-        `Application '${appId}' already has an active deployment (${dbActive.id}, state: ${dbActive.state}).`,
+        `${label} already has an active deployment (${dbActive.id}, state: ${dbActive.state}).`,
       );
     }
   }
@@ -234,9 +318,19 @@ export class DeploymentEngine {
     if (!app) {
       throw new NotFoundError('Application', input.applicationId);
     }
-    this.ensureAppNotDeploying(app.id);
 
     const environment = input.environment ?? 'production';
+    const isPreview = environment === 'preview' && input.prNumber !== undefined && input.prNumber > 0;
+    const prNumber = isPreview ? input.prNumber! : null;
+
+    if (isPreview && app.type === 'worker') {
+      throw new ValidationError(
+        'Background worker applications do not support HTTP pull request previews.',
+      );
+    }
+
+    this.ensureTargetNotDeploying(app.id, prNumber);
+
     const repo = this.dbContext.repos.repositories.findByApplicationId(app.id);
 
     if (!input.localSourceDir && !repo) {
@@ -245,12 +339,16 @@ export class DeploymentEngine {
       );
     }
 
+    const branch = input.branch ?? repo?.defaultBranch ?? null;
     const deployment = this.dbContext.repos.deployments.create({
       applicationId: app.id,
       environment,
       sourceType: input.sourceType ?? (input.localSourceDir ? 'cli' : 'git'),
-      branch: input.branch ?? repo?.defaultBranch ?? null,
+      branch,
       commitSha: input.commitSha ?? null,
+      commitMessage: input.commitMessage ?? null,
+      authorName: input.authorName ?? null,
+      prNumber,
       triggeredBy: input.triggeredBy ?? null,
       configSnapshot: {
         appType: app.type,
@@ -265,18 +363,40 @@ export class DeploymentEngine {
         restartPolicy: app.restartPolicy,
         maxRestarts: app.maxRestarts,
         remoteUrl: repo?.remoteUrl ?? null,
+        isPreview,
       },
     });
 
+    if (isPreview && prNumber !== null) {
+      this.dbContext.repos.previews.upsert({
+        applicationId: app.id,
+        prNumber,
+        branch: branch ?? `pr-${prNumber}`,
+        commitSha: input.commitSha ?? null,
+        title: input.previewTitle ?? null,
+        authorName: input.authorName ?? null,
+        htmlUrl: input.previewHtmlUrl ?? null,
+        deploymentId: deployment.id,
+        releaseId: deployment.releaseId,
+        processKey: app.type === 'server' ? makePreviewProcessKey(app.id, prNumber) : null,
+        status: 'building',
+        lastError: null,
+      });
+      this.notifyPreviewChanged(app.id, prNumber, 'building');
+    }
+
     const queued = this.transition(deployment.id, app.id, 'QUEUED', {
-      reason: 'Queued for execution',
-    });
-    this.dbContext.repos.applications.update(app.id, {
-      activeDeploymentId: queued.id,
-      status: 'deploying',
+      reason: isPreview ? `Queued PR #${prNumber} preview deployment` : 'Queued for execution',
     });
 
-    this.enqueueJob('deploy', queued.id, app.id, input);
+    if (!isPreview) {
+      this.dbContext.repos.applications.update(app.id, {
+        activeDeploymentId: queued.id,
+        status: 'deploying',
+      });
+    }
+
+    this.enqueueJob('deploy', queued.id, app.id, prNumber, input);
 
     return {
       deploymentId: queued.id,
@@ -302,7 +422,7 @@ export class DeploymentEngine {
     if (!app) {
       throw new NotFoundError('Application', target.applicationId);
     }
-    this.ensureAppNotDeploying(app.id);
+    this.ensureTargetNotDeploying(app.id, null);
 
     const appPaths = getAppPaths(this.homeDir, app.id);
     const releaseDir = assertPathWithinBase(
@@ -347,7 +467,7 @@ export class DeploymentEngine {
       status: 'deploying',
     });
 
-    this.enqueueJob('rollback', queued.id, app.id, input);
+    this.enqueueJob('rollback', queued.id, app.id, null, input);
 
     return {
       deploymentId: queued.id,
@@ -372,6 +492,7 @@ export class DeploymentEngine {
       environment: dep.environment,
       ...(dep.branch ? { branch: dep.branch } : {}),
       ...(dep.commitSha ? { commitSha: dep.commitSha } : {}),
+      ...(dep.prNumber !== null ? { prNumber: dep.prNumber } : {}),
       triggeredBy: triggeredBy ?? dep.triggeredBy,
     });
   }
@@ -401,13 +522,23 @@ export class DeploymentEngine {
     if (queueIdx !== -1) {
       const [job] = this.queue.splice(queueIdx, 1);
       job!.controller.abort();
-      this.activeAppIds.delete(dep.applicationId);
+      this.activeTargetKeys.delete(job!.targetKey);
       this.activeControllers.delete(dep.id);
       this.jobPromises.delete(dep.id);
       const cancelled = this.transition(dep.id, dep.applicationId, 'CANCELLED', {
         reason: `Cancelled while queued${input.triggeredBy ? ` by ${input.triggeredBy}` : ''}`,
       });
-      this.restoreAppStatusAfterAbort(dep.applicationId);
+      if (isPreviewDeployment(dep)) {
+        const preview = this.dbContext.repos.previews.findByAppAndPr(dep.applicationId, dep.prNumber!);
+        if (preview && preview.deploymentId === dep.id) {
+          this.dbContext.repos.previews.markStatus(preview.id, 'failed', {
+            lastError: 'Deployment cancelled while queued.',
+          });
+          this.notifyPreviewChanged(dep.applicationId, dep.prNumber!, 'failed');
+        }
+      } else {
+        this.restoreAppStatusAfterAbort(dep.applicationId);
+      }
       job!.resolveDone();
       return { deploymentId: cancelled.id, state: cancelled.state };
     }
@@ -427,8 +558,117 @@ export class DeploymentEngine {
     const updated = this.transition(dep.id, dep.applicationId, 'CANCELLED', {
       reason: `Cancelled${input.triggeredBy ? ` by ${input.triggeredBy}` : ''}`,
     });
-    this.restoreAppStatusAfterAbort(dep.applicationId);
+    if (!isPreviewDeployment(dep)) {
+      this.restoreAppStatusAfterAbort(dep.applicationId);
+    }
     return { deploymentId: updated.id, state: updated.state };
+  }
+
+  /**
+   * Stops and removes an isolated PR preview deployment without ever touching
+   * the application's production `current` symlink, process, or port allocation.
+   */
+  public async cleanupPreview(
+    applicationId: string,
+    prNumber: number,
+  ): Promise<{ cleaned: boolean; processStopped: boolean; releaseRemoved: boolean }> {
+    const appPaths = getAppPaths(this.homeDir, applicationId);
+    const preview = this.dbContext.repos.previews.findByAppAndPr(applicationId, prNumber);
+    const processKey = makePreviewProcessKey(applicationId, prNumber);
+    const targetKey = makeTargetKey(applicationId, prNumber);
+
+    // Abort any queued/active deployment for this exact preview slot.
+    const queuedIdx = this.queue.findIndex((j) => j.targetKey === targetKey);
+    if (queuedIdx !== -1) {
+      const [job] = this.queue.splice(queuedIdx, 1);
+      job!.controller.abort();
+      this.activeTargetKeys.delete(job!.targetKey);
+      this.activeControllers.delete(job!.deploymentId);
+      this.jobPromises.delete(job!.deploymentId);
+      try {
+        this.transition(job!.deploymentId, applicationId, 'CANCELLED', {
+          reason: `Preview PR #${prNumber} closed while queued.`,
+        });
+      } catch {
+        // Already terminal.
+      }
+      job!.resolveDone();
+    }
+    for (const activeJob of this.activeJobs.values()) {
+      if (activeJob.targetKey === targetKey) {
+        activeJob.controller.abort();
+        await activeJob.done;
+      }
+    }
+
+    if (preview) {
+      this.dbContext.repos.previews.markStatus(preview.id, 'cleaning_up');
+    }
+
+    let processStopped = false;
+    if (this.supervisor) {
+      try {
+        const st = await this.supervisor.getProcessStatus(processKey);
+        if (st && st.status !== 'stopped') {
+          await this.supervisor.stopProcess(processKey, this.gracefulStopTimeoutMs);
+          processStopped = true;
+        }
+      } catch {
+        // Process may already be absent or stopped.
+      }
+    }
+
+    if (preview?.deploymentId) {
+      this.dbContext.repos.ports.releaseByDeployment(preview.deploymentId);
+    }
+
+    const currentProdRelease = readCurrentReleaseId(appPaths);
+    let releaseRemoved = false;
+    const candidateReleaseIds = new Set<string>();
+    if (preview?.releaseId) candidateReleaseIds.add(preview.releaseId);
+    for (const dep of this.dbContext.repos.deployments.listByApplication(applicationId, {
+      page: 1,
+      limit: 200,
+    }).items) {
+      if (dep.environment === 'preview' && dep.prNumber === prNumber) {
+        candidateReleaseIds.add(dep.releaseId);
+      }
+    }
+    for (const relId of candidateReleaseIds) {
+      if (relId === currentProdRelease) continue;
+      const relDir = path.join(appPaths.releases, relId);
+      if (fs.existsSync(relDir)) {
+        this.cleanupFailedReleaseDir(appPaths.releases, relDir);
+        releaseRemoved = true;
+      }
+    }
+
+    // Remove isolated preview source checkout dir if present.
+    const previewSourceDir = path.join(appPaths.root, 'source-previews', `pr-${prNumber}`);
+    try {
+      const safePreviewSource = assertPathWithinBase(appPaths.root, previewSourceDir);
+      if (fs.existsSync(safePreviewSource)) {
+        fs.rmSync(safePreviewSource, { recursive: true, force: true });
+      }
+    } catch {
+      // Non-fatal cleanup.
+    }
+
+    if (preview) {
+      this.dbContext.repos.previews.markStatus(preview.id, 'closed', {
+        domainId: null,
+        hostname: null,
+        internalPort: null,
+        releaseId: null,
+      });
+      this.notifyPreviewChanged(applicationId, prNumber, 'closed');
+    }
+
+    return {
+      cleaned: preview !== null || processStopped || releaseRemoved,
+      processStopped,
+      releaseRemoved,
+    };
   }
 
   public listReleases(appId: string): ReleaseInfo[] {
@@ -510,6 +750,21 @@ export class DeploymentEngine {
           ? dep.configSnapshot.targetReleaseId
           : dep.releaseId;
 
+      if (isPreviewDeployment(dep)) {
+        const preview = this.dbContext.repos.previews.findByAppAndPr(app.id, dep.prNumber!);
+        this.transition(dep.id, app.id, 'FAILED', {
+          reason: 'Preview deployment interrupted by platform restart.',
+          errorMessage: 'Preview deployment was interrupted by a platform restart; production unchanged.',
+        });
+        if (preview && preview.deploymentId === dep.id) {
+          this.dbContext.repos.previews.markStatus(preview.id, 'failed', {
+            lastError: 'Interrupted by platform restart.',
+          });
+        }
+        markedFailed.push(dep.id);
+        continue;
+      }
+
       if (dep.state === 'PROMOTING' && currentOnDisk === expectedRelease) {
         this.transition(dep.id, app.id, 'READY', {
           reason: 'Finalized after platform restart (current symlink already promoted).',
@@ -551,14 +806,16 @@ export class DeploymentEngine {
     this.shuttingDown = true;
     for (const job of this.queue.splice(0, this.queue.length)) {
       job.controller.abort();
-      this.activeAppIds.delete(job.applicationId);
+      this.activeTargetKeys.delete(job.targetKey);
       this.activeControllers.delete(job.deploymentId);
       this.jobPromises.delete(job.deploymentId);
       try {
         this.transition(job.deploymentId, job.applicationId, 'CANCELLED', {
           reason: 'Cancelled due to platform shutdown.',
         });
-        this.restoreAppStatusAfterAbort(job.applicationId);
+        if (job.prNumber === null) {
+          this.restoreAppStatusAfterAbort(job.applicationId);
+        }
       } catch {
         // Ignore if already terminal.
       }
@@ -585,6 +842,7 @@ export class DeploymentEngine {
     kind: 'deploy' | 'rollback',
     deploymentId: string,
     applicationId: string,
+    prNumber: number | null,
     input: TriggerDeploymentInput | RollbackDeploymentInput,
   ): void {
     const controller = new AbortController();
@@ -592,16 +850,19 @@ export class DeploymentEngine {
     const done = new Promise<void>((resolve) => {
       resolveDone = resolve;
     });
+    const targetKey = makeTargetKey(applicationId, prNumber);
     const job: QueuedJob = {
       kind,
       deploymentId,
       applicationId,
+      targetKey,
+      prNumber,
       input,
       controller,
       done,
       resolveDone,
     };
-    this.activeAppIds.add(applicationId);
+    this.activeTargetKeys.add(targetKey);
     this.activeControllers.set(deploymentId, controller);
     this.jobPromises.set(deploymentId, done);
     this.queue.push(job);
@@ -635,7 +896,7 @@ export class DeploymentEngine {
       });
     } finally {
       this.activeJobs.delete(job.deploymentId);
-      this.activeAppIds.delete(job.applicationId);
+      this.activeTargetKeys.delete(job.targetKey);
       this.activeControllers.delete(job.deploymentId);
       this.jobPromises.delete(job.deploymentId);
       job.resolveDone();
@@ -656,14 +917,29 @@ export class DeploymentEngine {
   ): Promise<void> {
     const dep = this.dbContext.repos.deployments.findById(deploymentId)!;
     const app = this.dbContext.repos.applications.findById(dep.applicationId)!;
+    const isPreview = isPreviewDeployment(dep);
+    const prNumber = isPreview ? dep.prNumber! : null;
     const appPaths = ensureAppDirectories(this.homeDir, app.id);
     const releaseDir = assertPathWithinBase(
       appPaths.releases,
       path.join(appPaths.releases, dep.releaseId),
     );
+    const previewProcessKey = isPreview ? makePreviewProcessKey(app.id, prNumber!) : null;
     const candidateKey = `candidate:${dep.releaseId}`;
     let candidateStarted = false;
+    let previewProcessStarted = false;
     let runtimeSecrets: string[] = [];
+
+    const markPreviewFailed = (message: string) => {
+      if (!isPreview || prNumber === null) return;
+      const preview = this.dbContext.repos.previews.findByAppAndPr(app.id, prNumber);
+      if (preview && preview.deploymentId === deploymentId) {
+        this.dbContext.repos.previews.markStatus(preview.id, 'failed', {
+          lastError: message.slice(0, 500),
+        });
+        this.notifyPreviewChanged(app.id, prNumber, 'failed');
+      }
+    };
 
     try {
       this.checkCancelled(signal);
@@ -712,9 +988,18 @@ export class DeploymentEngine {
           this.dbContext.repos.gitCredentials.touchLastUsed(repo.credentialId);
         }
 
+        // Fetch previews into an isolated directory so they never race with production source checkout.
+        const fetchTargetDir = isPreview
+          ? assertPathWithinBase(
+              appPaths.root,
+              path.join(appPaths.root, 'source-previews', `pr-${prNumber}`),
+            )
+          : appPaths.source;
+        sourceDir = fetchTargetDir;
+
         const meta = await fetchRepositorySource({
           remoteUrl: repo.remoteUrl,
-          targetDir: appPaths.source,
+          targetDir: fetchTargetDir,
           allowedBaseDir: appPaths.root,
           ...(dep.branch ? { branch: dep.branch } : {}),
           ...(dep.commitSha ? { commitSha: dep.commitSha } : {}),
@@ -733,20 +1018,12 @@ export class DeploymentEngine {
 
         resolvedCommitSha = meta.commitSha;
         this.dbContext.repos.repositories.touchLastSynced(repo.id);
-        this.dbContext.db
-          .prepare(
-            `UPDATE deployments
-             SET commit_sha = ?, branch = ?, commit_message = ?, author_name = ?, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            meta.commitSha,
-            meta.branch ?? dep.branch,
-            meta.commitMessage,
-            meta.authorName,
-            this.now().toISOString(),
-            deploymentId,
-          );
+        this.dbContext.repos.deployments.updateCommitMetadata(deploymentId, {
+          commitSha: meta.commitSha,
+          branch: meta.branch ?? dep.branch,
+          commitMessage: meta.commitMessage ?? dep.commitMessage,
+          authorName: meta.authorName ?? dep.authorName,
+        });
         this.appendLog(
           deploymentId,
           app.id,
@@ -786,6 +1063,7 @@ export class DeploymentEngine {
         allowedReleaseBase: appPaths.releases,
         currentSymlinkPath: appPaths.current,
         commitSha: resolvedCommitSha,
+        appType: app.type,
         rootDirectory: app.rootDirectory,
         ...(app.installCommand !== null ? { installCommand: app.installCommand } : {}),
         ...(app.buildCommand !== null ? { buildCommand: app.buildCommand } : {}),
@@ -805,12 +1083,17 @@ export class DeploymentEngine {
         throw new CancelledDeploymentError();
       }
       if (!buildRes.success) {
+        const msg = buildRes.errorMessage ?? 'Build failed';
         this.transition(deploymentId, app.id, 'FAILED', {
-          reason: buildRes.errorMessage ?? 'Build failed',
-          errorMessage: buildRes.errorMessage ?? 'Build failed',
+          reason: msg,
+          errorMessage: msg,
           exitCode: buildRes.exitCode,
         });
-        this.restoreAppStatusAfterAbort(app.id);
+        if (isPreview) {
+          markPreviewFailed(msg);
+        } else {
+          this.restoreAppStatusAfterAbort(app.id);
+        }
         this.cleanupFailedReleaseDir(appPaths.releases, releaseDir);
         return;
       }
@@ -828,7 +1111,186 @@ export class DeploymentEngine {
       const startCommand =
         parseStartCommand(app.startCommand) ?? parseStartCommand(buildRes.startCommand);
 
-      // 5. Static vs Server/Worker promotion
+      // 5. Isolated PR preview path (never modifies production symlink/process/port!)
+      if (isPreview && prNumber !== null) {
+        if (app.type === 'static') {
+          const prevPreview = this.dbContext.repos.previews.findByAppAndPr(app.id, prNumber);
+          const previousPreviewRelease = prevPreview?.releaseId ?? null;
+          this.dbContext.repos.previews.upsert({
+            applicationId: app.id,
+            prNumber,
+            branch: dep.branch ?? `pr-${prNumber}`,
+            commitSha: resolvedCommitSha,
+            deploymentId,
+            releaseId: dep.releaseId,
+            processKey: null,
+            internalPort: null,
+            status: 'running',
+            lastError: null,
+          });
+          this.transition(deploymentId, app.id, 'PROMOTING', {
+            reason: `Activating static preview release '${dep.releaseId}' for PR #${prNumber}`,
+          });
+          this.transition(deploymentId, app.id, 'READY', {
+            reason: `Preview PR #${prNumber} release '${dep.releaseId}' is READY (production unchanged).`,
+          });
+          this.appendLog(
+            deploymentId,
+            app.id,
+            'system',
+            `Static preview release '${dep.releaseId}' ready for PR #${prNumber}.`,
+            runtimeSecrets,
+          );
+          this.notifyPreviewChanged(app.id, prNumber, 'running');
+          // Clean up superseded release dir for the same PR if not production current.
+          if (
+            previousPreviewRelease &&
+            previousPreviewRelease !== dep.releaseId &&
+            previousPreviewRelease !== readCurrentReleaseId(appPaths)
+          ) {
+            this.cleanupFailedReleaseDir(
+              appPaths.releases,
+              path.join(appPaths.releases, previousPreviewRelease),
+            );
+          }
+          return;
+        }
+
+        if (!this.supervisor) {
+          throw new CapabilityError(
+            'process_supervisor',
+            'Process supervisor is not connected; cannot start preview release.',
+          );
+        }
+        if (!startCommand) {
+          throw new ValidationError(
+            `Application '${app.id}' (${app.type}) has no start command configured or detected.`,
+          );
+        }
+
+        // Stop any previous preview instance for the SAME PR (production slot untouched!).
+        const existingPreview = this.dbContext.repos.previews.findByAppAndPr(app.id, prNumber);
+        const previousPreviewRelease = existingPreview?.releaseId ?? null;
+        const previousPreviewDepId = existingPreview?.deploymentId ?? null;
+        try {
+          const prevStatus = await this.supervisor.getProcessStatus(previewProcessKey!);
+          if (prevStatus && prevStatus.status !== 'stopped') {
+            await this.supervisor.stopProcess(previewProcessKey!, this.gracefulStopTimeoutMs);
+          }
+        } catch {
+          // Previous preview process may already be stopped.
+        }
+        if (previousPreviewDepId && previousPreviewDepId !== deploymentId) {
+          this.dbContext.repos.ports.releaseByDeployment(previousPreviewDepId);
+        }
+
+        this.transition(deploymentId, app.id, 'STARTING_CANDIDATE', {
+          reason: `Starting isolated preview release '${dep.releaseId}' for PR #${prNumber}`,
+        });
+
+        const previewEnv = this.buildCandidateRuntimeEnv(app, dep.releaseId, appPaths.shared, runtimeEnv);
+        previewEnv.MEOWDEPLOY_ENVIRONMENT = 'preview';
+        previewEnv.MEOWDEPLOY_PR_NUMBER = String(prNumber);
+
+        const previewStatus = await this.supervisor.startProcess({
+          appId: app.id,
+          processKey: previewProcessKey!,
+          deploymentId,
+          command: startCommand,
+          cwd: releaseDir,
+          allowedCwdBase: appPaths.releases,
+          env: previewEnv,
+          secretValues: runtimeSecrets,
+          allocatePort: true,
+          portPurpose: 'preview',
+          restartPolicy: 'on_failure',
+          maxRestarts: 3,
+          logFilePath: path.join(appPaths.logs, `preview-pr-${prNumber}.log`),
+          healthCheck: app.healthCheck,
+        });
+        previewProcessStarted = true;
+
+        // Wait for health check on preview process.
+        this.transition(deploymentId, app.id, 'HEALTH_CHECK', {
+          reason: `Running health check on PR #${prNumber} preview`,
+          internalPort: previewStatus.internalPort,
+        });
+        const previewHealth = await this.verifyCandidateHealth({
+          deploymentId,
+          app,
+          candidateKey: previewProcessKey!,
+          releaseDir,
+          host: previewStatus.host,
+          port: previewStatus.internalPort,
+          pid: previewStatus.pid,
+          startTime: previewStatus.processStartTime,
+          healthType: app.healthCheck.type,
+          runtimeSecrets,
+          signal,
+        });
+
+        if (!previewHealth.healthy) {
+          await this.stopCandidateSafely(previewProcessKey!);
+          previewProcessStarted = false;
+          this.dbContext.repos.ports.releaseByDeployment(deploymentId);
+          this.cleanupFailedReleaseDir(appPaths.releases, releaseDir);
+          this.transition(deploymentId, app.id, 'FAILED', {
+            reason: `Preview PR #${prNumber} failed health check.`,
+            errorMessage: previewHealth.message,
+            healthCheckResult: previewHealth.details,
+          });
+          markPreviewFailed(previewHealth.message);
+          return;
+        }
+
+        this.checkCancelled(signal);
+
+        this.transition(deploymentId, app.id, 'PROMOTING', {
+          reason: `Marking PR #${prNumber} preview release '${dep.releaseId}' active`,
+          internalPort: previewStatus.internalPort,
+          healthCheckResult: previewHealth.details,
+        });
+        this.dbContext.repos.previews.upsert({
+          applicationId: app.id,
+          prNumber,
+          branch: dep.branch ?? `pr-${prNumber}`,
+          commitSha: resolvedCommitSha,
+          deploymentId,
+          releaseId: dep.releaseId,
+          processKey: previewProcessKey!,
+          internalPort: previewStatus.internalPort,
+          status: 'running',
+          lastError: null,
+        });
+        this.transition(deploymentId, app.id, 'READY', {
+          reason: `Preview PR #${prNumber} is READY on private loopback port ${previewStatus.internalPort ?? 'n/a'}.`,
+          internalPort: previewStatus.internalPort,
+          healthCheckResult: previewHealth.details,
+        });
+        this.appendLog(
+          deploymentId,
+          app.id,
+          'system',
+          `Preview PR #${prNumber} running on port ${previewStatus.internalPort ?? 'n/a'} (production unchanged).`,
+          runtimeSecrets,
+        );
+        this.notifyPreviewChanged(app.id, prNumber, 'running');
+        previewProcessStarted = false;
+
+        if (
+          previousPreviewRelease &&
+          previousPreviewRelease !== dep.releaseId &&
+          previousPreviewRelease !== readCurrentReleaseId(appPaths)
+        ) {
+          this.cleanupFailedReleaseDir(
+            appPaths.releases,
+            path.join(appPaths.releases, previousPreviewRelease),
+          );
+        }
+        return;
+      }
+
+      // 6. Static vs Server/Worker production promotion
       if (app.type === 'static') {
         await this.promoteRelease(deploymentId, app, appPaths, dep.releaseId, null, null, null);
         return;
@@ -935,15 +1397,25 @@ export class DeploymentEngine {
       if (candidateStarted) {
         await this.stopCandidateSafely(candidateKey);
       }
+      if (previewProcessStarted && previewProcessKey) {
+        await this.stopCandidateSafely(previewProcessKey);
+        this.dbContext.repos.ports.releaseByDeployment(deploymentId);
+      }
       if (err instanceof CancelledDeploymentError || signal.aborted) {
         this.cleanupFailedReleaseDir(appPaths.releases, releaseDir);
         const cur = this.dbContext.repos.deployments.findById(deploymentId);
         if (cur && cur.state !== 'CANCELLED' && cur.state !== 'FAILED' && cur.state !== 'READY') {
           this.transition(deploymentId, app.id, 'CANCELLED', {
-            reason: 'Deployment cancelled; previous release preserved.',
+            reason: isPreview
+              ? `Preview PR #${prNumber} cancelled; production unchanged.`
+              : 'Deployment cancelled; previous release preserved.',
           });
         }
-        this.restoreAppStatusAfterAbort(app.id);
+        if (isPreview) {
+          markPreviewFailed('Deployment cancelled.');
+        } else {
+          this.restoreAppStatusAfterAbort(app.id);
+        }
         return;
       }
 
@@ -957,7 +1429,11 @@ export class DeploymentEngine {
           errorMessage: message,
         });
       }
-      this.restoreAppStatusAfterAbort(app.id);
+      if (isPreview) {
+        markPreviewFailed(message);
+      } else {
+        this.restoreAppStatusAfterAbort(app.id);
+      }
     }
   }
 
@@ -1294,10 +1770,13 @@ export class DeploymentEngine {
       throw err;
     }
 
-    // Safely prune old releases while protecting current, immediate previous, and active deployments.
+    // Safely prune old releases while protecting current, immediate previous, active previews, and active deployments.
     const protectedIds = new Set<string>([releaseId]);
     if (previousReleaseId) {
       protectedIds.add(previousReleaseId);
+    }
+    for (const previewRelId of this.dbContext.repos.previews.listProtectedReleaseIds(app.id)) {
+      protectedIds.add(previewRelId);
     }
     for (const active of this.dbContext.repos.deployments.findAllActive()) {
       if (active.applicationId === app.id) {

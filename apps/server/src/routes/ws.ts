@@ -29,6 +29,13 @@ const WS_CHANNELS = [
   'domain.status_changed',
   'certificate.status_changed',
   'certificate.expiring',
+  'webhook.received',
+  'preview.updated',
+  'job.execution_changed',
+  'metrics.updated',
+  'service.status_changed',
+  'alert.triggered',
+  'backup.status_changed',
 ] as const;
 
 const CHANNEL_PERMISSIONS: Readonly<Record<PlatformEventName, readonly Permission[]>> = {
@@ -41,6 +48,13 @@ const CHANNEL_PERMISSIONS: Readonly<Record<PlatformEventName, readonly Permissio
   'domain.status_changed': ['domains:read'],
   'certificate.status_changed': ['domains:read'],
   'certificate.expiring': ['domains:read'],
+  'webhook.received': ['apps:read'],
+  'preview.updated': ['deployments:read'],
+  'job.execution_changed': ['jobs:read'],
+  'metrics.updated': ['apps:read'],
+  'service.status_changed': ['apps:read'],
+  'alert.triggered': ['settings:read'],
+  'backup.status_changed': ['backups:read'],
 };
 
 const ClientMessageSchema = z.discriminatedUnion('type', [

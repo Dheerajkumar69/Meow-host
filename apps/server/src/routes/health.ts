@@ -83,6 +83,8 @@ export function registerHealthRoutes(
                 'UNSUPPORTED',
                 'AVAILABLE_WITH_CONFIGURATION',
               ]),
+              backups: z.enum(['AVAILABLE', 'UNSUPPORTED']),
+              updater: z.enum(['AVAILABLE', 'AVAILABLE_WITH_CONFIGURATION', 'UNSUPPORTED']),
             }),
             counts: z.object({
               users: z.number(),
@@ -159,6 +161,14 @@ export function registerHealthRoutes(
             ctx.config.securityMode === 'pre_provisioned_isolated_workers'
               ? ('AVAILABLE_WITH_CONFIGURATION' as const)
               : ('UNSUPPORTED' as const),
+          backups: ctx.backupService
+            ? ('AVAILABLE' as const)
+            : ('UNSUPPORTED' as const),
+          updater: ctx.updateManager
+            ? ctx.updateManager.getVersionInfo().installLayout === 'versioned_release'
+              ? ('AVAILABLE' as const)
+              : ('AVAILABLE_WITH_CONFIGURATION' as const)
+            : ('UNSUPPORTED' as const),
         },
         counts: {
           users: ctx.dbContext.repos.users.count(),

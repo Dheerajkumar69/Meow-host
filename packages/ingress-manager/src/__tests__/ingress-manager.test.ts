@@ -349,26 +349,33 @@ describe('@meowdeploy/ingress-manager', () => {
       assert.equal(proxy.getStatus().httpsEnabled, false);
       assert.equal(proxy.getStatus().httpBound, true);
     } finally {
-      await proxy.stop();
+      await proxy.stop(100);
       await new Promise<void>((r) => backend.close(() => r()));
     }
   });
 
   it('proxies WebSocket upgrades bidirectionally and tears down cleanly', async () => {
     const wsServer = http.createServer();
+    const wsSockets = new Set<net.Socket>();
     wsServer.on('upgrade', (req, socket) => {
+      const tcpSock = socket as net.Socket;
+      wsSockets.add(tcpSock);
+      tcpSock.once('close', () => wsSockets.delete(tcpSock));
+      tcpSock.on('error', () => tcpSock.destroy());
       const key = req.headers['sec-websocket-key'];
       const accept = crypto
         .createHash('sha1')
         .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
         .digest('base64');
-      socket.write(
+      tcpSock.write(
         `HTTP/1.1 101 Switching Protocols\r\n` +
           `Upgrade: websocket\r\n` +
           `Connection: Upgrade\r\n` +
           `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
       );
-      socket.on('data', (chunk) => socket.write(chunk));
+      tcpSock.on('data', (chunk) => {
+        if (!tcpSock.destroyed) tcpSock.write(chunk);
+      });
     });
     await new Promise<void>((r) => wsServer.listen(0, '127.0.0.1', r));
     const wsPort = (wsServer.address() as net.AddressInfo).port;
@@ -422,7 +429,8 @@ describe('@meowdeploy/ingress-manager', () => {
       await new Promise((r) => setTimeout(r, 50));
       assert.equal(proxy.getStatus().activeWebSockets, 0);
     } finally {
-      await proxy.stop();
+      for (const s of wsSockets) s.destroy();
+      await proxy.stop(100);
       await new Promise<void>((r) => wsServer.close(() => r()));
     }
   });
@@ -529,7 +537,7 @@ describe('@meowdeploy/ingress-manager', () => {
       assert.equal((await httpGet({ port: proxyPort, host: 'site.example.com', path: '/%2e%2e/secret-outside.txt' })).status, 404);
       assert.equal((await httpGet({ port: proxyPort, host: 'site.example.com', path: '/escape.txt' })).status, 404);
     } finally {
-      await proxy.stop();
+      await proxy.stop(100);
     }
   });
 
@@ -609,7 +617,7 @@ describe('@meowdeploy/ingress-manager', () => {
       assert.equal(load2.rejected.length, 1);
       assert.equal(proxy.getStatus().certificateCount, 2);
     } finally {
-      await proxy.stop();
+      await proxy.stop(100);
       await new Promise<void>((r) => backend.close(() => r()));
     }
   });

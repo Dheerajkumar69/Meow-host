@@ -17,18 +17,27 @@ import {
   type ServerContext,
 } from './context.js';
 import { createAuthGuards } from './plugins/auth.js';
+import { createDashboardNotFoundHandler, isDashboardStaticPath } from './plugins/dashboard.js';
 import { registerRequestContextAndErrors } from './plugins/error-handler.js';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerAppRoutes } from './routes/apps.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerBackupRoutes } from './routes/backups.js';
 import { registerDeploymentRoutes } from './routes/deployments.js';
 import { registerDomainRoutes } from './routes/domains.js';
+import { registerGitRoutes } from './routes/git.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerIngressRoutes } from './routes/ingress.js';
+import { registerJobRoutes } from './routes/jobs.js';
+import { registerMonitoringRoutes } from './routes/monitoring.js';
 import { registerProcessRoutes } from './routes/processes.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerRuntimeRoutes } from './routes/runtimes.js';
+import { registerServiceRoutes } from './routes/services.js';
+import { registerStorageRoutes } from './routes/storage.js';
+import { registerUpdateRoutes } from './routes/updates.js';
 import { registerUserRoutes } from './routes/users.js';
+import { registerWebhookRoutes } from './routes/webhooks.js';
 import { registerWebSocketRoutes } from './routes/ws.js';
 
 export interface ServerInstance {
@@ -55,6 +64,16 @@ export async function createServer(options: CreateServerOptions): Promise<Server
     domainManager: options.domainManager,
     certificateManager: options.certificateManager,
     syncIngressRoutes: options.syncIngressRoutes,
+    gitAutomation: options.gitAutomation,
+    scheduler: options.scheduler,
+    metricsCollector: options.metricsCollector,
+    notifications: options.notifications,
+    serviceManager: options.serviceManager,
+    backupService: options.backupService,
+    updateManager: options.updateManager,
+    dashboardDistDir: options.dashboardDistDir,
+    gitFetchImpl: options.gitFetchImpl,
+    gitDnsResolver: options.gitDnsResolver,
     now: options.now ?? (() => new Date()),
     authLockout: {
       maxAttempts: options.authLockout?.maxAttempts ?? 5,
@@ -77,15 +96,22 @@ export async function createServer(options: CreateServerOptions): Promise<Server
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
 
-  registerRequestContextAndErrors(app, ctx);
+  const dashboardNotFound = createDashboardNotFoundHandler(ctx);
+  registerRequestContextAndErrors(app, ctx, dashboardNotFound);
 
   await app.register(helmet, {
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'"],
+        imgSrc: ["'self'", 'data:'],
+        fontSrc: ["'self'"],
+        connectSrc: ["'self'"],
         objectSrc: ["'none'"],
         frameAncestors: ["'none'"],
         baseUri: ["'self'"],
+        formAction: ["'self'"],
       },
     },
     frameguard: { action: 'deny' },
@@ -133,7 +159,7 @@ export async function createServer(options: CreateServerOptions): Promise<Server
   await app.register(rateLimit, {
     max: ctx.config.server.rateLimitMax,
     timeWindow: '1 minute',
-    allowList: [],
+    allowList: (request) => isDashboardStaticPath(request.url),
     errorResponseBuilder: () =>
       new RateLimitError('Too many requests. Please slow down and try again.'),
   });
@@ -183,6 +209,14 @@ export async function createServer(options: CreateServerOptions): Promise<Server
   registerRuntimeRoutes(app, ctx, guards);
   registerDomainRoutes(app, ctx, guards);
   registerIngressRoutes(app, ctx, guards);
+  registerGitRoutes(app, ctx, guards);
+  registerJobRoutes(app, ctx, guards);
+  registerStorageRoutes(app, ctx, guards);
+  registerMonitoringRoutes(app, ctx, guards);
+  registerServiceRoutes(app, ctx, guards);
+  registerBackupRoutes(app, ctx, guards);
+  registerUpdateRoutes(app, ctx, guards);
+  registerWebhookRoutes(app, ctx);
   registerAdminRoutes(app, ctx, guards);
 
   const wsController = registerWebSocketRoutes(app, ctx);

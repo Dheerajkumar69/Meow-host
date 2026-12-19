@@ -12,11 +12,15 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "tsc -b tsconfig.json",
+    "build": "tsc -b tsconfig.json && npm --workspace @meowdeploy/dashboard run build",
+    "build:dashboard": "npm --workspace @meowdeploy/dashboard run build",
+    "dev:dashboard": "npm --workspace @meowdeploy/dashboard run dev",
     "clean": "tsc -b --clean tsconfig.json",
-    "typecheck": "tsc -b tsconfig.json --noEmit",
-    "test": "node --test packages/*/dist/**/*.test.js apps/*/dist/**/*.test.js",
-    "start:server": "node apps/server/dist/main.js"
+    "typecheck": "tsc -b tsconfig.json && npm --workspace @meowdeploy/dashboard run typecheck",
+    "test": "npm --workspace @meowdeploy/dashboard run test:build && node --test packages/*/dist/**/*.test.js apps/*/dist/**/*.test.js apps/dashboard/dist-test/**/*.test.js",
+    "test:acceptance": "node --test apps/server/dist/__tests__/acceptance-workflows.test.js",
+    "start:server": "node apps/server/dist/main.js",
+    "cli": "node apps/cli/dist/bin.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

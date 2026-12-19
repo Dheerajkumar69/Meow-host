@@ -94,4 +94,81 @@ export class WebhooksRepository {
       )
       .run(status, errorMessage, now, id);
   }
+
+  public listByRepository(
+    repositoryId: string,
+    options: { page?: number; limit?: number } = {},
+  ): { items: WebhookEventRecord[]; total: number } {
+    const page = Math.max(1, options.page ?? 1);
+    const limit = Math.min(Math.max(1, options.limit ?? 25), 100);
+    const offset = (page - 1) * limit;
+
+    const totalRow = this.db
+      .prepare('SELECT COUNT(*) AS count FROM webhook_events WHERE repository_id = ?')
+      .get(repositoryId) as { count: number };
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM webhook_events
+         WHERE repository_id = ?
+         ORDER BY received_at DESC, rowid DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(repositoryId, limit, offset) as Array<{
+      id: string;
+      provider: WebhookProvider;
+      delivery_id: string;
+      event_type: string;
+      repository_id: string | null;
+      signature_valid: number;
+      status: WebhookEventStatus;
+      payload_sha256: string;
+      error_message: string | null;
+      received_at: string;
+      processed_at: string | null;
+    }>;
+
+    return {
+      total: Number(totalRow.count),
+      items: rows.map((row) => ({
+        id: row.id,
+        provider: row.provider,
+        deliveryId: row.delivery_id,
+        eventType: row.event_type,
+        repositoryId: row.repository_id,
+        signatureValid: row.signature_valid === 1,
+        status: row.status,
+        payloadSha256: row.payload_sha256,
+        errorMessage: row.error_message,
+        receivedAt: row.received_at,
+        processedAt: row.processed_at,
+      })),
+    };
+  }
+
+  public countRecentRejected(repositoryId: string | null, sinceIso: string): number {
+    if (repositoryId) {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS count FROM webhook_events
+           WHERE repository_id = ? AND status = 'rejected' AND received_at >= ?`,
+        )
+        .get(repositoryId, sinceIso) as { count: number };
+      return Number(row.count);
+    }
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM webhook_events
+         WHERE status = 'rejected' AND received_at >= ?`,
+      )
+      .get(sinceIso) as { count: number };
+    return Number(row.count);
+  }
+
+  public pruneOldEvents(beforeIso: string): number {
+    const res = this.db
+      .prepare('DELETE FROM webhook_events WHERE received_at <= ?')
+      .run(beforeIso);
+    return Number(res.changes);
+  }
 }

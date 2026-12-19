@@ -65,6 +65,64 @@ export interface PlatformEventMap {
     daysRemaining: number;
     timestamp: string;
   };
+  'webhook.received': {
+    webhookEventId: string;
+    provider: 'github' | 'gitlab' | 'bitbucket' | 'generic';
+    repositoryId: string | null;
+    applicationId: string | null;
+    eventType: string;
+    status: 'received' | 'processed' | 'ignored' | 'rejected' | 'failed';
+    timestamp: string;
+  };
+  'preview.updated': {
+    previewId: string;
+    applicationId: string;
+    prNumber: number;
+    status: 'building' | 'running' | 'failed' | 'stopped' | 'cleaning_up' | 'closed';
+    hostname: string | null;
+    deploymentId: string | null;
+    timestamp: string;
+  };
+  'job.execution_changed': {
+    jobId: string;
+    executionId: string;
+    applicationId: string | null;
+    status: 'running' | 'succeeded' | 'failed' | 'timed_out' | 'skipped';
+    exitCode: number | null;
+    durationMs: number | null;
+    timestamp: string;
+  };
+  'metrics.updated': {
+    scope: 'host' | 'app';
+    applicationId: string | null;
+    cpuPercent: number | null;
+    memoryRssBytes: number | null;
+    diskUsedPercent: number | null;
+    timestamp: string;
+  };
+  'service.status_changed': {
+    serviceId: string;
+    applicationId: string | null;
+    engine: 'sqlite' | 'postgres' | 'redis' | 'external';
+    status: 'stopped' | 'starting' | 'running' | 'failed' | 'unsupported';
+    lastHealthStatus: string | null;
+    timestamp: string;
+  };
+  'alert.triggered': {
+    eventType: string;
+    severity: 'info' | 'warning' | 'critical';
+    summary: string;
+    resourceId: string | null;
+    timestamp: string;
+  };
+  'backup.status_changed': {
+    backupId: string;
+    kind: 'database' | 'volume' | 'full';
+    status: 'creating' | 'verified' | 'failed' | 'restored';
+    sizeBytes: number;
+    error?: string;
+    timestamp: string;
+  };
 }
 
 export type PlatformEventName = keyof PlatformEventMap;

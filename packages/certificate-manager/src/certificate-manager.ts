@@ -230,36 +230,7 @@ export class CertificateManager {
     const fetchImpl = options.fetchImpl ?? this.fetchImpl;
     const dnsResolver = options.dnsResolver ?? this.dnsResolver;
 
-    const acmeAccount = await this.getOrCreateAcmeAccount(directoryUrl, options.email, {
-      ...(fetchImpl ? { fetchImpl } : {}),
-      ...(dnsResolver ? { dnsResolver } : {}),
-    });
-
-    const client = new AcmeClient({
-      directoryUrl,
-      accountPrivateKeyPem: acmeAccount.privateKeyPem,
-      accountUrl: acmeAccount.accountUrl,
-      pollIntervalMs: this.pollIntervalMs,
-      maxPollAttempts: this.maxPollAttempts,
-      ...(fetchImpl ? { fetchImpl } : {}),
-      ...(dnsResolver ? { dnsResolver } : {}),
-    });
-
-    const { orderUrl, order } = await client.createOrder(domain.hostname);
-    const authzUrl = order.authorizations[0];
-    if (!authzUrl) {
-      throw new CertificateError('ACME order returned no authorizations.', { statusCode: 502 });
-    }
-    const authz = await client.fetchAuthorization(authzUrl);
-    const dnsChallenge = authz.challenges.find((c) => c.type === 'dns-01');
-    if (!dnsChallenge) {
-      throw new CertificateError('ACME server did not offer a dns-01 challenge for this domain.', {
-        statusCode: 502,
-      });
-    }
-
-    const txtRecordName = getAcmeChallengeRecordName(domain.hostname);
-    const txtRecordValue = computeDns01TxtValue(dnsChallenge.token, acmeAccount.privateKeyPem);
+    const existingCert = this.dbContext.repos.domains.findCertificateByDomainId(domain.id);
     const certKeyPair = generateEcdsaKeyPair();
 
     // Encrypt DNS provider config + email + directoryUrl bound with domain-specific AAD.
@@ -273,6 +244,71 @@ export class CertificateManager {
       this.keyManager,
       this.credAad(domain.id, domain.hostname),
     );
+
+    const recordFailure = (err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      const record = this.dbContext.repos.domains.upsertCertificate({
+        domainId: domain.id,
+        hostname: domain.hostname,
+        provider: 'acme_dns01',
+        dnsCredentialsEnc,
+        certPath: existingCert?.certPath ?? null,
+        keyPath: existingCert?.keyPath ?? null,
+        issuer: existingCert?.issuer ?? null,
+        status: existingCert?.certPath ? existingCert.status : 'failed',
+        issuedAt: existingCert?.issuedAt ?? null,
+        expiresAt: existingCert?.expiresAt ?? null,
+        lastError: message,
+      });
+      this.emitStatusChanged(record, message);
+    };
+
+    let acmeAccount: StoredAcmeAccount;
+    let client: AcmeClient;
+    let orderUrl: string;
+    let order: import('./acme-client.js').AcmeOrderResponse;
+    let authzUrl: string;
+    let dnsChallenge: { type: string; url: string; status: string; token: string };
+
+    try {
+      acmeAccount = await this.getOrCreateAcmeAccount(directoryUrl, options.email, {
+        ...(fetchImpl ? { fetchImpl } : {}),
+        ...(dnsResolver ? { dnsResolver } : {}),
+      });
+
+      client = new AcmeClient({
+        directoryUrl,
+        accountPrivateKeyPem: acmeAccount.privateKeyPem,
+        accountUrl: acmeAccount.accountUrl,
+        pollIntervalMs: this.pollIntervalMs,
+        maxPollAttempts: this.maxPollAttempts,
+        ...(fetchImpl ? { fetchImpl } : {}),
+        ...(dnsResolver ? { dnsResolver } : {}),
+      });
+
+      const createdOrder = await client.createOrder(domain.hostname);
+      orderUrl = createdOrder.orderUrl;
+      order = createdOrder.order;
+      const firstAuthzUrl = order.authorizations[0];
+      if (!firstAuthzUrl) {
+        throw new CertificateError('ACME order returned no authorizations.', { statusCode: 502 });
+      }
+      authzUrl = firstAuthzUrl;
+      const authz = await client.fetchAuthorization(authzUrl);
+      const chall = authz.challenges.find((c) => c.type === 'dns-01');
+      if (!chall) {
+        throw new CertificateError('ACME server did not offer a dns-01 challenge for this domain.', {
+          statusCode: 502,
+        });
+      }
+      dnsChallenge = chall;
+    } catch (err) {
+      recordFailure(err);
+      throw err;
+    }
+
+    const txtRecordName = getAcmeChallengeRecordName(domain.hostname);
+    const txtRecordValue = computeDns01TxtValue(dnsChallenge.token, acmeAccount.privateKeyPem);
 
     const provider = createDns01Provider(options.dnsProvider, {
       ...(fetchImpl ? { fetchImpl } : {}),

@@ -123,6 +123,58 @@ export const PlatformConfigSchema = z
           .default(10 * 1024 * 1024),
       })
       .prefault({}),
+    git: z
+      .object({
+        webhookMaxBodyBytes: z
+          .number()
+          .int()
+          .min(16 * 1024)
+          .max(5 * 1024 * 1024)
+          .default(1_048_576),
+        webhookRateLimitMaxPerMinute: z.number().int().min(5).max(600).default(60),
+        webhookTimestampSkewSeconds: z.number().int().min(30).max(3600).default(300),
+        defaultMaxActivePreviewsPerApp: z.number().int().min(1).max(50).default(5),
+        closedPreviewRetentionHours: z.number().int().min(1).max(720).default(24),
+      })
+      .prefault({}),
+    monitoring: z
+      .object({
+        sampleIntervalMs: z.number().int().min(2_000).max(300_000).default(15_000),
+        historySize: z.number().int().min(10).max(1_440).default(120),
+        diskAlertThresholdPercent: z.number().int().min(50).max(99).default(85),
+        alertCooldownSeconds: z.number().int().min(30).max(86_400).default(3_600),
+      })
+      .prefault({}),
+    scheduler: z
+      .object({
+        tickIntervalMs: z.number().int().min(1_000).max(60_000).default(10_000),
+        maxConcurrentJobs: z.number().int().min(1).max(16).default(2),
+        maxQueuedPerJob: z.number().int().min(1).max(20).default(3),
+        executionRetentionCount: z.number().int().min(10).max(500).default(50),
+      })
+      .prefault({}),
+    backup: z
+      .object({
+        retentionDatabaseCount: z.number().int().min(1).max(100).default(7),
+        retentionVolumeCount: z.number().int().min(1).max(100).default(5),
+        retentionFullCount: z.number().int().min(1).max(50).default(3),
+        maxArchiveBytes: z
+          .number()
+          .int()
+          .min(1024 * 1024)
+          .max(50 * 1024 * 1024 * 1024)
+          .default(2 * 1024 * 1024 * 1024),
+        maxArchiveEntries: z.number().int().min(100).max(500_000).default(100_000),
+        autoBackupIntervalHours: z.number().int().min(0).max(720).default(0),
+      })
+      .prefault({}),
+    updates: z
+      .object({
+        manifestUrl: z.string().url().nullable().default(null),
+        publicKeyPem: z.string().min(1).nullable().default(null),
+        requireSignature: z.boolean().default(true),
+      })
+      .prefault({}),
     deploymentRetentionCount: z.number().int().min(2).max(100).default(5),
     securityMode: SecurityModeSchema.default('trusted_single_user'),
     startupMode: StartupModeSchema.default('manual'),
@@ -209,6 +261,11 @@ export interface LoadConfigOptions {
     ingress: Partial<PlatformConfig['ingress']>;
     appPortRange: Partial<PlatformConfig['appPortRange']>;
     build: Partial<PlatformConfig['build']>;
+    git: Partial<PlatformConfig['git']>;
+    monitoring: Partial<PlatformConfig['monitoring']>;
+    scheduler: Partial<PlatformConfig['scheduler']>;
+    backup: Partial<PlatformConfig['backup']>;
+    updates: Partial<PlatformConfig['updates']>;
     deploymentRetentionCount: number;
     securityMode: SecurityMode;
     startupMode: StartupMode;
@@ -263,6 +320,34 @@ export function loadPlatformConfig(options: LoadConfigOptions = {}): PlatformCon
   const buildConcurrency =
     ov.build?.concurrency ??
     parseOptionalInt(env.MEOWDEPLOY_BUILD_CONCURRENCY, 'MEOWDEPLOY_BUILD_CONCURRENCY');
+  const webhookRateLimit =
+    ov.git?.webhookRateLimitMaxPerMinute ??
+    parseOptionalInt(env.MEOWDEPLOY_WEBHOOK_RATE_LIMIT, 'MEOWDEPLOY_WEBHOOK_RATE_LIMIT');
+  const maxPreviewsPerApp =
+    ov.git?.defaultMaxActivePreviewsPerApp ??
+    parseOptionalInt(env.MEOWDEPLOY_MAX_PREVIEWS_PER_APP, 'MEOWDEPLOY_MAX_PREVIEWS_PER_APP');
+  const closedPreviewRetentionHours =
+    ov.git?.closedPreviewRetentionHours ??
+    parseOptionalInt(
+      env.MEOWDEPLOY_CLOSED_PREVIEW_RETENTION_HOURS,
+      'MEOWDEPLOY_CLOSED_PREVIEW_RETENTION_HOURS',
+    );
+  const backupRetentionDb =
+    ov.backup?.retentionDatabaseCount ??
+    parseOptionalInt(env.MEOWDEPLOY_BACKUP_RETENTION_DB, 'MEOWDEPLOY_BACKUP_RETENTION_DB');
+  const backupRetentionVolume =
+    ov.backup?.retentionVolumeCount ??
+    parseOptionalInt(env.MEOWDEPLOY_BACKUP_RETENTION_VOLUME, 'MEOWDEPLOY_BACKUP_RETENTION_VOLUME');
+  const backupRetentionFull =
+    ov.backup?.retentionFullCount ??
+    parseOptionalInt(env.MEOWDEPLOY_BACKUP_RETENTION_FULL, 'MEOWDEPLOY_BACKUP_RETENTION_FULL');
+  const autoBackupIntervalHours =
+    ov.backup?.autoBackupIntervalHours ??
+    parseOptionalInt(env.MEOWDEPLOY_AUTO_BACKUP_HOURS, 'MEOWDEPLOY_AUTO_BACKUP_HOURS');
+  const updateManifestUrlFromEnv =
+    env.MEOWDEPLOY_UPDATE_MANIFEST_URL && env.MEOWDEPLOY_UPDATE_MANIFEST_URL.trim() !== ''
+      ? env.MEOWDEPLOY_UPDATE_MANIFEST_URL.trim()
+      : undefined;
   const corsOriginsFromEnv =
     env.MEOWDEPLOY_CORS_ORIGINS !== undefined && env.MEOWDEPLOY_CORS_ORIGINS.trim() !== ''
       ? env.MEOWDEPLOY_CORS_ORIGINS.split(',')
@@ -355,6 +440,76 @@ export function loadPlatformConfig(options: LoadConfigOptions = {}): PlatformCon
         ? { defaultTimeoutMs: ov.build.defaultTimeoutMs }
         : {}),
       ...(ov.build?.maxLogBytes !== undefined ? { maxLogBytes: ov.build.maxLogBytes } : {}),
+    },
+    git: {
+      ...(ov.git?.webhookMaxBodyBytes !== undefined
+        ? { webhookMaxBodyBytes: ov.git.webhookMaxBodyBytes }
+        : {}),
+      ...(webhookRateLimit !== undefined ? { webhookRateLimitMaxPerMinute: webhookRateLimit } : {}),
+      ...(ov.git?.webhookTimestampSkewSeconds !== undefined
+        ? { webhookTimestampSkewSeconds: ov.git.webhookTimestampSkewSeconds }
+        : {}),
+      ...(maxPreviewsPerApp !== undefined
+        ? { defaultMaxActivePreviewsPerApp: maxPreviewsPerApp }
+        : {}),
+      ...(closedPreviewRetentionHours !== undefined
+        ? { closedPreviewRetentionHours }
+        : {}),
+    },
+    monitoring: {
+      ...(ov.monitoring?.sampleIntervalMs !== undefined
+        ? { sampleIntervalMs: ov.monitoring.sampleIntervalMs }
+        : {}),
+      ...(ov.monitoring?.historySize !== undefined
+        ? { historySize: ov.monitoring.historySize }
+        : {}),
+      ...(ov.monitoring?.diskAlertThresholdPercent !== undefined
+        ? { diskAlertThresholdPercent: ov.monitoring.diskAlertThresholdPercent }
+        : {}),
+      ...(ov.monitoring?.alertCooldownSeconds !== undefined
+        ? { alertCooldownSeconds: ov.monitoring.alertCooldownSeconds }
+        : {}),
+    },
+    scheduler: {
+      ...(ov.scheduler?.tickIntervalMs !== undefined
+        ? { tickIntervalMs: ov.scheduler.tickIntervalMs }
+        : {}),
+      ...(ov.scheduler?.maxConcurrentJobs !== undefined
+        ? { maxConcurrentJobs: ov.scheduler.maxConcurrentJobs }
+        : {}),
+      ...(ov.scheduler?.maxQueuedPerJob !== undefined
+        ? { maxQueuedPerJob: ov.scheduler.maxQueuedPerJob }
+        : {}),
+      ...(ov.scheduler?.executionRetentionCount !== undefined
+        ? { executionRetentionCount: ov.scheduler.executionRetentionCount }
+        : {}),
+    },
+    backup: {
+      ...(backupRetentionDb !== undefined ? { retentionDatabaseCount: backupRetentionDb } : {}),
+      ...(backupRetentionVolume !== undefined
+        ? { retentionVolumeCount: backupRetentionVolume }
+        : {}),
+      ...(backupRetentionFull !== undefined ? { retentionFullCount: backupRetentionFull } : {}),
+      ...(ov.backup?.maxArchiveBytes !== undefined
+        ? { maxArchiveBytes: ov.backup.maxArchiveBytes }
+        : {}),
+      ...(ov.backup?.maxArchiveEntries !== undefined
+        ? { maxArchiveEntries: ov.backup.maxArchiveEntries }
+        : {}),
+      ...(autoBackupIntervalHours !== undefined ? { autoBackupIntervalHours } : {}),
+    },
+    updates: {
+      ...(ov.updates?.manifestUrl !== undefined
+        ? { manifestUrl: ov.updates.manifestUrl }
+        : updateManifestUrlFromEnv !== undefined
+          ? { manifestUrl: updateManifestUrlFromEnv }
+          : {}),
+      ...(ov.updates?.publicKeyPem !== undefined
+        ? { publicKeyPem: ov.updates.publicKeyPem }
+        : {}),
+      ...(ov.updates?.requireSignature !== undefined
+        ? { requireSignature: ov.updates.requireSignature }
+        : {}),
     },
     ...(ov.deploymentRetentionCount !== undefined
       ? { deploymentRetentionCount: ov.deploymentRetentionCount }

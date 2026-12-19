@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "./dist-test",
+    "rootDir": "./src/lib",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": [
+    "src/lib/types.ts",
+    "src/lib/csrf.ts",
+    "src/lib/log-buffer.ts",
+    "src/lib/format.ts",
+    "src/lib/api-error.ts",
+    "src/lib/dotenv.ts",
+    "src/lib/__tests__/*.test.ts"
+  ]
+}

@@ -3,7 +3,7 @@ import { generateId } from '@meowdeploy/security';
 import { ConflictError } from '@meowdeploy/shared';
 import { withTransaction } from '../connection.js';
 
-export type PortPurpose = 'app' | 'candidate' | 'service' | 'ingress';
+export type PortPurpose = 'app' | 'candidate' | 'preview' | 'service' | 'ingress';
 
 export interface PortAllocationRecord {
   id: string;
@@ -198,6 +198,31 @@ export class PortsRepository {
       : this.db
           .prepare(
             "UPDATE port_allocations SET status = 'released', released_at = ? WHERE purpose = 'candidate' AND status = 'allocated'",
+          )
+          .run(now);
+    return Number(res.changes);
+  }
+
+  public findActiveByDeployment(deploymentId: string): PortAllocationRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM port_allocations WHERE deployment_id = ? AND status = 'allocated' ORDER BY allocated_at DESC LIMIT 1",
+      )
+      .get(deploymentId) as RawPortRow | undefined;
+    return row ? toPortAllocation(row) : null;
+  }
+
+  public releasePreviewPorts(applicationId?: string): number {
+    const now = new Date().toISOString();
+    const res = applicationId
+      ? this.db
+          .prepare(
+            "UPDATE port_allocations SET status = 'released', released_at = ? WHERE application_id = ? AND purpose = 'preview' AND status = 'allocated'",
+          )
+          .run(now, applicationId)
+      : this.db
+          .prepare(
+            "UPDATE port_allocations SET status = 'released', released_at = ? WHERE purpose = 'preview' AND status = 'allocated'",
           )
           .run(now);
     return Number(res.changes);

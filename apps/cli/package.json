@@ -1,0 +1,23 @@
+{
+  "name": "@meowdeploy/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "meowdeploy": "./dist/bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@meowdeploy/backup": "0.1.0",
+    "@meowdeploy/database": "0.1.0",
+    "@meowdeploy/security": "0.1.0",
+    "@meowdeploy/shared": "0.1.0"
+  }
+}

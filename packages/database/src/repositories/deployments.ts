@@ -361,4 +361,54 @@ export class DeploymentsRepository {
       createdAt: row.created_at,
     }));
   }
+
+  public updateCommitMetadata(
+    deploymentId: string,
+    meta: {
+      commitSha?: string | null;
+      branch?: string | null;
+      commitMessage?: string | null;
+      authorName?: string | null;
+    },
+  ): DeploymentRecord {
+    const existing = this.findById(deploymentId);
+    if (!existing) throw new NotFoundError('Deployment', deploymentId);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE deployments
+         SET commit_sha = ?, branch = ?, commit_message = ?, author_name = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        meta.commitSha !== undefined ? meta.commitSha : existing.commitSha,
+        meta.branch !== undefined ? meta.branch : existing.branch,
+        meta.commitMessage !== undefined ? meta.commitMessage : existing.commitMessage,
+        meta.authorName !== undefined ? meta.authorName : existing.authorName,
+        now,
+        deploymentId,
+      );
+    return this.findById(deploymentId)!;
+  }
+
+  public findRecentByCommit(
+    applicationId: string,
+    environment: EnvEnvironment,
+    branch: string,
+    commitSha: string,
+    sinceIso: string,
+  ): DeploymentRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM deployments
+         WHERE application_id = ? AND environment = ? AND branch = ? AND commit_sha = ?
+           AND created_at >= ?
+           AND state NOT IN ('FAILED', 'CANCELLED')
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(applicationId, environment, branch, commitSha, sinceIso) as
+      | RawDeploymentRow
+      | undefined;
+    return row ? toDeployment(row) : null;
+  }
 }

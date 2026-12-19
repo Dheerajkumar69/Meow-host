@@ -28,6 +28,7 @@ export interface BuildRequest {
   /** Optional path to the app's live `current` symlink; engine refuses to build into it. */
   currentSymlinkPath?: string;
   commitSha?: string | null;
+  appType?: 'static' | 'server' | 'worker';
   rootDirectory?: string | null;
   installCommand?: readonly string[] | string | null;
   buildCommand?: readonly string[] | string | null;
@@ -310,9 +311,10 @@ export class BuildEngine {
       }
     }
 
-    // Stage output cleanly into isolated release directory.
+    // Stage output cleanly into isolated release directory (honoring explicit appType over heuristic detection).
+    const effectiveAppType = request.appType ?? detected.appType;
     const outputSourceDir =
-      detected.appType === 'static' && outputRel
+      effectiveAppType === 'static' && outputRel
         ? resolveContainedDir(workDir, outputRel, 'outputDirectory')
         : workDir;
 
@@ -352,7 +354,7 @@ export class BuildEngine {
         releaseId: request.releaseId,
         commitSha: request.commitSha ?? null,
         framework: detected.framework,
-        appType: detected.appType,
+        appType: effectiveAppType,
         runtime: managedRuntimeEnv?.runtimeName ?? detected.runtime,
         runtimeVersion: managedRuntimeEnv?.version ?? detected.compatibility.detectedVersion,
         packageManager: detected.packageManager,

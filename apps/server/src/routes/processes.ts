@@ -1,13 +1,17 @@
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { detectStartupPersistence } from '@meowdeploy/process-manager';
+import {
+  detectStartupPersistence,
+  type ManagedProcessStatus,
+} from '@meowdeploy/process-manager';
 import {
   CapabilityError,
   CapabilityStatusSchema,
   LogLevelSchema,
   NotFoundError,
   StartupModeSchema,
+  ValidationError,
 } from '@meowdeploy/shared';
 import type { ServerContext } from '../context.js';
 import { recordAudit, type createAuthGuards } from '../plugins/auth.js';
@@ -167,6 +171,114 @@ export function registerProcessRoutes(
       } catch {
         return { supervisorConnected: false, live: null, latestRecord };
       }
+    },
+  );
+
+  typed.post(
+    '/api/v1/apps/:id/start',
+    {
+      preHandler: [guards.requirePermission('apps:control'), guards.requireCsrf],
+      schema: {
+        tags: ['processes'],
+        summary: 'Start a stopped or crashed application process from its current release',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        params: z.object({ id: z.string().min(1).max(128) }),
+        body: z
+          .object({
+            gracefulTimeoutMs: z.number().int().min(100).max(60_000).optional(),
+          })
+          .nullable()
+          .optional(),
+        response: {
+          200: z.object({
+            process: ManagedProcessStatusSchema.nullable(),
+            deploymentId: z.string().optional(),
+            state: z.string().optional(),
+          }),
+        },
+      },
+    },
+    async (request) => {
+      const appId = request.params.id;
+      const application = ctx.dbContext.repos.applications.findById(appId);
+      if (!application) {
+        throw new NotFoundError('Application', appId);
+      }
+      if (application.type === 'static') {
+        throw new ValidationError(
+          'Static applications do not run a background process; they are served directly by ingress.',
+        );
+      }
+      if (!ctx.supervisor) {
+        throw new CapabilityError(
+          'process_supervisor',
+          'Supervisor daemon is not connected to this API server.',
+        );
+      }
+
+      const current = await ctx.supervisor.getProcessStatus(appId);
+      if (current && (current.status === 'running' || current.status === 'starting')) {
+        return { process: current };
+      }
+
+      let proc: ManagedProcessStatus | null = null;
+      if (current) {
+        proc = await ctx.supervisor.restartProcess(appId, request.body?.gracefulTimeoutMs);
+      } else {
+        if (!application.currentReleaseId) {
+          throw new ValidationError(
+            `Application '${application.slug}' has no deployed release to start. Deploy it first.`,
+          );
+        }
+        if (!ctx.deploymentExecutor) {
+          throw new CapabilityError(
+            'deployment_engine',
+            'Deployment engine is not connected; cannot launch release process.',
+          );
+        }
+        const deps = ctx.dbContext.repos.deployments.listByApplication(appId, { page: 1, limit: 50 });
+        const target = deps.items.find(
+          (d) => d.releaseId === application.currentReleaseId && (d.state === 'READY' || d.state === 'ROLLED_BACK'),
+        );
+        if (!target) {
+          throw new ValidationError(
+            `Current release '${application.currentReleaseId}' has no restorable deployment record.`,
+          );
+        }
+        const launched = await ctx.deploymentExecutor.rollbackDeployment({
+          deploymentId: target.id,
+          triggeredBy: request.auth!.user.id,
+        });
+        recordAudit(ctx, request, {
+          action: 'app.started',
+          resourceType: 'application',
+          resourceId: appId,
+          summary: `Started application '${application.slug}' from release '${launched.releaseId}'.`,
+        });
+        return {
+          process: null,
+          deploymentId: launched.deploymentId,
+          state: launched.state,
+        };
+      }
+
+      if (ctx.syncIngressRoutes) {
+        try {
+          await ctx.syncIngressRoutes();
+        } catch (err) {
+          ctx.logger.warn('ingress.sync_after_start_failed', {
+            appId,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      recordAudit(ctx, request, {
+        action: 'app.started',
+        resourceType: 'application',
+        resourceId: appId,
+        summary: `Started application process '${appId}'.`,
+      });
+      return { process: proc };
     },
   );
 

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import type { DatabaseContext, DomainRecord } from '@meowdeploy/database';
+import path from 'node:path';
+import type { DatabaseContext, DomainRecord, PreviewDeploymentRecord } from '@meowdeploy/database';
 import type { IngressRoute } from '@meowdeploy/ingress-manager';
 import { generateOpaqueToken } from '@meowdeploy/security';
 import {
@@ -169,6 +170,14 @@ export class DomainManager {
     domainStatusTargets: Map<string, DomainRecord['routingStatus']>;
   } {
     const domains = this.dbContext.repos.domains.listAll();
+    const activePreviews = this.dbContext.repos.previews.listActive();
+    const previewByDomainId = new Map<string, PreviewDeploymentRecord>();
+    const previewByHostname = new Map<string, PreviewDeploymentRecord>();
+    for (const preview of activePreviews) {
+      if (preview.domainId) previewByDomainId.set(preview.domainId, preview);
+      if (preview.hostname) previewByHostname.set(preview.hostname.toLowerCase(), preview);
+    }
+
     const routes: IngressRoute[] = [];
     const domainStatusTargets = new Map<string, DomainRecord['routingStatus']>();
 
@@ -182,6 +191,68 @@ export class DomainManager {
       if (app.type === 'worker') {
         // Background workers do not expose HTTP ingress routes.
         domainStatusTargets.set(domain.id, 'inactive');
+        continue;
+      }
+
+      // Preview domains route strictly to their isolated preview release / port (never production current!).
+      if (domain.environment === 'preview') {
+        const preview =
+          previewByDomainId.get(domain.id) ??
+          previewByHostname.get(domain.hostname.toLowerCase()) ??
+          null;
+        if (!preview) {
+          domainStatusTargets.set(domain.id, 'inactive');
+          continue;
+        }
+        if (preview.status === 'building') {
+          domainStatusTargets.set(domain.id, 'pending');
+          continue;
+        }
+        if (preview.status !== 'running') {
+          domainStatusTargets.set(domain.id, 'inactive');
+          continue;
+        }
+
+        if (app.type === 'static') {
+          const appPaths = getAppPaths(this.homeDir, app.id);
+          const releaseDir = preview.releaseId
+            ? path.join(appPaths.releases, preview.releaseId)
+            : null;
+          if (releaseDir && fs.existsSync(releaseDir)) {
+            routes.push({
+              id: `dom:${domain.id}`,
+              domainId: domain.id,
+              applicationId: app.id,
+              hostname: domain.hostname,
+              isWildcard: domain.isWildcard,
+              kind: 'static',
+              staticConfig: {
+                rootDir: releaseDir,
+                allowedBaseDir: appPaths.releases,
+                spaFallback: true,
+              },
+            });
+            domainStatusTargets.set(domain.id, 'active');
+          } else {
+            domainStatusTargets.set(domain.id, 'error');
+          }
+          continue;
+        }
+
+        if (preview.internalPort !== null) {
+          routes.push({
+            id: `dom:${domain.id}`,
+            domainId: domain.id,
+            applicationId: app.id,
+            hostname: domain.hostname,
+            isWildcard: domain.isWildcard,
+            kind: 'proxy',
+            targets: [{ host: '127.0.0.1', port: preview.internalPort }],
+          });
+          domainStatusTargets.set(domain.id, 'active');
+        } else {
+          domainStatusTargets.set(domain.id, 'pending');
+        }
         continue;
       }
 

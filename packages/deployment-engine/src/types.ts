@@ -49,6 +49,11 @@ export interface TriggerDeploymentInput {
   environment?: EnvEnvironment;
   branch?: string;
   commitSha?: string;
+  commitMessage?: string;
+  authorName?: string;
+  prNumber?: number;
+  previewTitle?: string;
+  previewHtmlUrl?: string;
   triggeredBy?: string | null;
   sourceType?: 'git' | 'archive' | 'cli';
   /** Internal/CLI/testing override for an already-fetched/extracted local source directory. */
@@ -91,6 +96,17 @@ export interface RecoverySummary {
   candidatePortsReleased: number;
 }
 
+export interface DeploymentStateHookPayload {
+  deploymentId: string;
+  applicationId: string;
+  state: string;
+  environment: EnvEnvironment;
+  commitSha: string | null;
+  branch: string | null;
+  prNumber: number | null;
+  errorMessage: string | null;
+}
+
 export interface DeploymentEngineOptions {
   homeDir: string;
   dbContext: DatabaseContext;
@@ -110,5 +126,9 @@ export interface DeploymentEngineOptions {
   candidateHealthTimeoutMs?: number;
   /** Optional hook fired after a release is committed READY (e.g., to reload ingress routes). */
   onReleasePromoted?: (appId: string, releaseId: string) => void | Promise<void>;
+  /** Optional hook fired on deployment state transitions (e.g., commit status reporting). */
+  onDeploymentStateChanged?: (payload: DeploymentStateHookPayload) => void | Promise<void>;
+  /** Optional hook fired when a PR preview deployment changes status (e.g., domain provisioning / ingress reload). */
+  onPreviewChanged?: (appId: string, prNumber: number, status: string) => void | Promise<void>;
   now?: () => Date;
 }

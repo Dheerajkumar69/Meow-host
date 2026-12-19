@@ -576,16 +576,22 @@ export class IngressProxyServer {
         return;
       }
 
+      if (outcome === 'payload_too_large') {
+        this.errorCount += 1;
+        sendPlainError(res, 413, 'Request body exceeds configured size limit.');
+        return;
+      }
+
       this.markTargetUnhealthy(target);
+      if (outcome === 'timeout') {
+        this.errorCount += 1;
+        sendPlainError(res, 504, 'Upstream server timed out.');
+        return;
+      }
+
       if (attempt === maxAttempts - 1) {
         this.errorCount += 1;
-        if (outcome === 'timeout') {
-          sendPlainError(res, 504, 'Upstream server timed out.');
-        } else if (outcome === 'payload_too_large') {
-          sendPlainError(res, 413, 'Request body exceeds configured size limit.');
-        } else {
-          sendPlainError(res, 502, 'Upstream server is unreachable or returned an invalid response.');
-        }
+        sendPlainError(res, 502, 'Upstream server is unreachable or returned an invalid response.');
         return;
       }
     }
@@ -604,10 +610,12 @@ export class IngressProxyServer {
 
     return new Promise((resolve) => {
       let settled = false;
+      let detachReqListeners = () => {};
       const finish = (status: 'ok' | 'error' | 'timeout' | 'payload_too_large' | 'aborted') => {
         if (settled) return;
         settled = true;
         clearTimeout(overallTimer);
+        detachReqListeners();
         resolve(status);
       };
 
@@ -657,6 +665,56 @@ export class IngressProxyServer {
       }, requestTimeoutMs);
       overallTimer.unref();
 
+      let receivedBytes = 0;
+      const onData = (chunk: Buffer) => {
+        receivedBytes += chunk.length;
+        this.bytesIn += chunk.length;
+        if (receivedBytes > maxBodyBytes) {
+          proxyReq.destroy();
+          finish('payload_too_large');
+          return;
+        }
+        if (!proxyReq.write(chunk)) {
+          req.pause();
+          proxyReq.once('drain', () => req.resume());
+        }
+      };
+
+      const onEnd = () => {
+        if (!proxyReq.destroyed) {
+          proxyReq.end();
+        }
+      };
+
+      const onAborted = () => {
+        proxyReq.destroy();
+        finish('aborted');
+      };
+
+      const onReqError = () => {
+        proxyReq.destroy();
+        finish('aborted');
+      };
+
+      detachReqListeners = () => {
+        req.off('aborted', onAborted);
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onReqError);
+      };
+
+      // If this is a bodyless/already-ended request (e.g., GET retry on failover), finish immediately.
+      const method = (req.method ?? 'GET').toUpperCase();
+      if (req.readableEnded || (method === 'GET' || method === 'HEAD') && !req.headers['transfer-encoding'] && (!req.headers['content-length'] || req.headers['content-length'] === '0')) {
+        req.resume();
+        proxyReq.end();
+      } else {
+        req.on('aborted', onAborted);
+        req.on('data', onData);
+        req.on('end', onEnd);
+        req.on('error', onReqError);
+      }
+
       proxyReq.on('timeout', () => {
         proxyReq.destroy(new Error('Upstream timeout'));
         finish('timeout');
@@ -671,37 +729,6 @@ export class IngressProxyServer {
           message: err.message,
         });
         finish('error');
-      });
-
-      req.on('aborted', () => {
-        proxyReq.destroy();
-        finish('aborted');
-      });
-
-      let receivedBytes = 0;
-      req.on('data', (chunk: Buffer) => {
-        receivedBytes += chunk.length;
-        this.bytesIn += chunk.length;
-        if (receivedBytes > maxBodyBytes) {
-          proxyReq.destroy();
-          finish('payload_too_large');
-          return;
-        }
-        if (!proxyReq.write(chunk)) {
-          req.pause();
-          proxyReq.once('drain', () => req.resume());
-        }
-      });
-
-      req.on('end', () => {
-        if (!proxyReq.destroyed) {
-          proxyReq.end();
-        }
-      });
-
-      req.on('error', () => {
-        proxyReq.destroy();
-        finish('aborted');
       });
     });
   }
@@ -819,6 +846,8 @@ export class IngressProxyServer {
       upstreamSocket.on('timeout', teardown);
       clientSocket.on('error', teardown);
       upstreamSocket.on('error', teardown);
+      clientSocket.once('end', teardown);
+      upstreamSocket.once('end', teardown);
       clientSocket.once('close', teardown);
       upstreamSocket.once('close', teardown);
 

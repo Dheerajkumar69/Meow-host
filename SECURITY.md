@@ -77,3 +77,34 @@ Future worker adapters will support separately provisioned Unix accounts or remo
 
 - **Part 11:** Webhook HMAC signature verification, replay protection, repository identity validation.
 - **Part 13:** Full automated security test suite covering auth bypass, authz bypass, CSRF, SSRF, path traversal, malicious archives, symlinks, command injection, webhook forgery, secret/log leakage, and unauthenticated WebSockets.
+
+
+## Part 7 & Part 8 Security Controls
+
+- **Reverse proxy forwarded-header spoofing:** `trustUpstreamProxy` defaults to `false`; untrusted client-supplied `X-Forwarded-*`, `Forwarded`, and `X-Real-IP` headers are stripped and regenerated from the peer socket.
+- **Ingress upstream SSRF guard:** Proxy routes restrict upstream targets to loopback addresses (`127.0.0.1`/`::1`) and unprivileged ports (`1024–65535`) by default.
+- **Static site containment:** Blocks `.meowdeploy-release.json`, dotfiles (except `/.well-known`), null bytes, backslashes, percent-encoded traversal, and symlinks escaping the real release root.
+- **TLS/ACME credential security:** DNS-01 provider credentials and ACME account keys are encrypted with AES-256-GCM bound to domain-specific AAD and stored via `KeyManager`; private keys and cert files are written atomically with `0600` permissions inside `0700` directories.
+- **External proxy safety:** Detection checks actual `W_OK` permissions without `sudo`; generated Caddy/Nginx/Traefik snippets validate hostnames/upstreams against config injection.
+- **CLI credential & transport hygiene:** Plaintext `http://` to non-loopback hosts is rejected unless `--allow-insecure-http` is explicitly passed; credentials are stored atomically with `0600` permissions inside a `0700` dir and refused if group/world-readable; tokens and secret env values are never echoed to stdout/stderr.
+
+
+## Part 9 — Dashboard & Same-Origin SPA Security Controls
+
+- **Strict Content Security Policy (zero `'unsafe-inline'`, zero `'unsafe-eval'`):** `script-src 'self'`, `style-src 'self'`, `font-src 'self'`, `img-src 'self' data:`, `connect-src 'self'`, `form-action 'self'`, `object-src 'none'`, `frame-ancestors 'none'`, `base-uri 'self'`.
+- **Self-hosted assets & external theme bootstrap:** `@fontsource/inter` and `@fontsource/jetbrains-mono` are emitted as separate `/assets/*.woff2` files (`assetsInlineLimit: 0`) so `font-src 'self'` never needs `data:`. Theme initialization runs via `/theme-init.js` (stores theme preference only, never secrets).
+- **Session & CSRF hygiene:** No auth tokens or secrets are ever placed in `localStorage`/`sessionStorage` or WebSocket query strings. The browser authenticates via `HttpOnly`, `SameSite=Lax` cookies and sends `X-CSRF-Token` on all mutating API requests. WebSocket close code `4401` immediately clears session state without retry loops.
+- **Hardened static SPA handler (`apps/server/src/plugins/dashboard.ts`):** Canonicalizes `dashboardDistDir` with `fs.realpathSync`, rejects null bytes/backslashes/`..`/dotfiles before path normalization, verifies symlink containment via `realpathSync`, sets `X-Content-Type-Options: nosniff`, immutable caching only on `/assets/*`, `no-cache` on `index.html`, and preserves JSON `404` for all `/api/*` routes.
+- **Repository link SSRF & secret preservation:** `PUT /api/v1/apps/:id/repository` enforces CSRF + `apps:write`, validates URLs with `validateGitRemoteUrl({ allowInsecureHttp: false, allowPrivateHosts: false })` (blocking `http:`, `file:`, embedded credentials, and loopback/private/metadata targets), validates refs with `validateGitRef()`, records audit events, and preserves existing encrypted webhook secrets on update.
+
+
+## Part 13 — Backups, No-Sudo Installer, Signed Updater & Security QA
+
+- **Encryption keyring separation:** Full backup bundles (`kind: 'full'`) explicitly exclude `data/encryption/keyring.json` and record `includesEncryptionKey: false` in `manifest.json`. Verification fails if any key file is detected inside a bundle. There is no HTTP endpoint to export the keyring.
+- **Bounded-memory integrity & symlink defense:** `packages/database/src/backup.ts` hashes files using fixed 64 KiB chunked reads (`sha256File`) and async streaming (`sha256FileStream`) and rejects symlinks via `lstatSync` in verify, restore, and prune operations.
+- **Streaming tar.gz security (`@meowdeploy/backup`):** Pure-Node POSIX/USTAR writer with PAX long-path support, zero shell interpolation, `0600` atomic writes, setuid/setgid/sticky/world-write bit stripping, symlink containment enforcement, and full pre-restore manifest per-file SHA-256 verification.
+- **Safe restore & retention:** Live SQLite DB/full backup restores return `409 Conflict` from the API with the exact offline CLI command (`meowdeploy backup restore <id> --yes`) to prevent WAL corruption. Volume restores run online with pre-restore safety backups and atomic directory swap + rollback. Retention pruning and `deleteBackup` unconditionally protect the last verified backup per group.
+- **Redacted metadata export:** `GET /api/v1/backups/export` (`Cache-Control: no-store`) exports structural metadata only — never environment values, credentials, password hashes, tokens, or encryption keys.
+- **Safe signed updater (`UpdateManager`):** Versioned-release layout (`releases/<version>` + atomic `current` symlink flip), SSRF-protected HTTPS manifest check (`safeFetch`), constant-time SHA-256 + Ed25519 signature verification (fails closed by default), mandatory pre-update verified backup, compatibility checks before swap, and atomic rollback without overwriting running binaries.
+- **No-sudo installer (`scripts/install.sh` / `uninstall.sh`):** Rejects UID 0 by default, rejects system prefixes (`/etc`, `/usr`, `/opt`, `/var`, `/bin`, `/sbin`, `/lib`), requires SHA-256 for tarball installs, pre-validates archive entries against traversal, enforces `0700`/`0600` modes, and never invokes `sudo` or `docker`.
+- **Section 26 Security QA Suite (`apps/server/src/__tests__/security-suite.test.ts`):** Automated tests covering auth bypass, setup replay, brute-force lockout, RBAC/CSRF/Origin enforcement, SSRF (loopback/RFC1918/metadata/IPv6-mapped/`file://`/DNS rebinding/redirects), path traversal, symlink escapes, malicious archives, command injection metacharacters, webhook forgery, secret leakage, unauthenticated/unauthorized WebSocket access, multi-tenancy honesty, and end-to-end unprivileged installer verification.

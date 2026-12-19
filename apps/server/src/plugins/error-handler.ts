@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { FastifyError, FastifyInstance } from 'fastify';
+import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { hasZodFastifySchemaValidationErrors } from 'fastify-type-provider-zod';
 import { PlatformError } from '@meowdeploy/shared';
 import type { ServerContext } from '../context.js';
@@ -9,6 +9,7 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 export function registerRequestContextAndErrors(
   app: FastifyInstance,
   ctx: ServerContext,
+  notFoundFallback?: ((request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply>) | null,
 ): void {
   app.decorateRequest('auth', null);
   app.decorateRequest('requestId', '');
@@ -36,6 +37,9 @@ export function registerRequestContextAndErrors(
   });
 
   app.setNotFoundHandler(async (request, reply) => {
+    if (notFoundFallback) {
+      return notFoundFallback(request, reply);
+    }
     return reply.status(404).send({
       error: {
         code: 'NOT_FOUND',
