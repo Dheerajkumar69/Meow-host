@@ -29,13 +29,63 @@ const LimitsSchema = z.object({
   activeProtections: z.array(z.string()),
 });
 
+const SwapSchema = z.object({
+  totalBytes: z.number(),
+  freeBytes: z.number(),
+  usedBytes: z.number(),
+  usedPercent: z.number(),
+});
+
+const MountDiskSchema = z.object({
+  path: z.string(),
+  device: z.string(),
+  mountPoint: z.string(),
+  fsType: z.string(),
+  totalBytes: z.number(),
+  freeBytes: z.number(),
+  availableBytes: z.number(),
+  usedBytes: z.number(),
+  usedPercent: z.number(),
+});
+
+const NetworkSchema = z.object({
+  rxBytes: z.number(),
+  txBytes: z.number(),
+  rxBytesPerSec: z.number().nullable(),
+  txBytesPerSec: z.number().nullable(),
+  interfaces: z.array(
+    z.object({
+      name: z.string(),
+      rxBytes: z.number(),
+      txBytes: z.number(),
+    }),
+  ),
+});
+
+const GpuSchema = z.object({
+  index: z.number(),
+  name: z.string(),
+  utilizationPercent: z.number().nullable(),
+  memoryUtilizationPercent: z.number().nullable(),
+  memoryUsedBytes: z.number().nullable(),
+  memoryTotalBytes: z.number().nullable(),
+  memoryUsedPercent: z.number().nullable(),
+  temperatureCelsius: z.number().nullable(),
+  powerDrawWatts: z.number().nullable(),
+  powerLimitWatts: z.number().nullable(),
+  fanSpeedPercent: z.number().nullable(),
+});
+
 const HostSnapshotSchema = z.object({
   timestamp: z.string(),
   cpuPercent: z.number().nullable(),
+  cpuCores: z.number(),
+  cpuTempCelsius: z.number().nullable(),
   memoryTotalBytes: z.number(),
   memoryUsedBytes: z.number(),
   memoryAvailableBytes: z.number(),
   memoryUsedPercent: z.number(),
+  swap: SwapSchema.nullable(),
   loadAverage: z.tuple([z.number(), z.number(), z.number()]),
   uptimeSeconds: z.number(),
   processCount: z.number(),
@@ -49,6 +99,9 @@ const HostSnapshotSchema = z.object({
       usedPercent: z.number(),
     })
     .nullable(),
+  disks: z.array(MountDiskSchema),
+  network: NetworkSchema.nullable(),
+  gpus: z.array(GpuSchema),
   platformMemoryRssBytes: z.number(),
 });
 

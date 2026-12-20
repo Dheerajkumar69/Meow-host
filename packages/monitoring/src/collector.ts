@@ -10,25 +10,41 @@ import {
   computeCpuPercent,
   countUserProcesses,
   measureDirectorySize,
+  readAllDiskUsages,
+  readCpuTemperatureCelsius,
   readDiskUsage,
   readHostCpuTotals,
   readHostMemoryInfo,
+  readHostSwapInfo,
+  readNetworkTotals,
+  readNvidiaGpuMetrics,
   readProcessMetrics,
   type DiskUsageInfo,
+  type GpuMetricsInfo,
   type HostCpuTotals,
+  type HostSwapInfo,
+  type MountDiskUsageInfo,
+  type NetworkMetricsInfo,
+  type NetworkTotals,
 } from './proc-metrics.js';
 
 export interface HostMetricsSnapshot {
   timestamp: string;
   cpuPercent: number | null;
+  cpuCores: number;
+  cpuTempCelsius: number | null;
   memoryTotalBytes: number;
   memoryUsedBytes: number;
   memoryAvailableBytes: number;
   memoryUsedPercent: number;
+  swap: HostSwapInfo | null;
   loadAverage: [number, number, number];
   uptimeSeconds: number;
   processCount: number;
   disk: DiskUsageInfo | null;
+  disks: MountDiskUsageInfo[];
+  network: NetworkMetricsInfo | null;
+  gpus: GpuMetricsInfo[];
   platformMemoryRssBytes: number;
 }
 
@@ -101,6 +117,10 @@ export class MetricsCollector {
 
   private timer: NodeJS.Timeout | null = null;
   private prevHostCpu: HostCpuTotals | null = null;
+  private prevNetwork: { sample: NetworkTotals; atMs: number } | null = null;
+  private latestGpus: GpuMetricsInfo[] = [];
+  private gpuRefreshInFlight = false;
+  private gpuProbeAvailable = true;
   private readonly prevAppCpu = new Map<string, { ticks: number; hostTotal: number; startTime: string }>();
   private readonly hostHistory: HostMetricsSnapshot[] = [];
   private readonly appHistory = new Map<string, AppMetricsSnapshot[]>();
@@ -119,11 +139,32 @@ export class MetricsCollector {
 
   public start(): void {
     if (this.timer) return;
+    void this.refreshGpus();
     this.collect();
     this.timer = setInterval(() => {
+      void this.refreshGpus();
       this.collect();
     }, this.sampleIntervalMs);
     this.timer.unref();
+  }
+
+  private async refreshGpus(): Promise<void> {
+    if (!this.gpuProbeAvailable || this.gpuRefreshInFlight) return;
+    this.gpuRefreshInFlight = true;
+    try {
+      const result = await readNvidiaGpuMetrics();
+      this.gpuProbeAvailable = result.available;
+      this.latestGpus = result.gpus;
+      // Mirror fresh GPU telemetry onto the latest host snapshot immediately when available.
+      const last = this.hostHistory[this.hostHistory.length - 1];
+      if (last && result.gpus.length > 0) {
+        last.gpus = result.gpus;
+      }
+    } catch {
+      // Ignore unexpected probe errors.
+    } finally {
+      this.gpuRefreshInFlight = false;
+    }
   }
 
   public stop(): void {
@@ -134,7 +175,9 @@ export class MetricsCollector {
   }
 
   public collect(): { host: HostMetricsSnapshot; apps: AppMetricsSnapshot[] } {
-    const timestamp = this.now().toISOString();
+    const nowDate = this.now();
+    const nowMs = nowDate.getTime();
+    const timestamp = nowDate.toISOString();
     const curCpu = readHostCpuTotals();
     const cpuPercent = computeCpuPercent(this.prevHostCpu, curCpu);
     const hostTotalDelta =
@@ -142,15 +185,45 @@ export class MetricsCollector {
     this.prevHostCpu = curCpu;
 
     const mem = readHostMemoryInfo();
+    const swap = readHostSwapInfo();
+    const cpuTempCelsius = readCpuTemperatureCelsius();
     const disk = readDiskUsage(this.homeDir);
+    const disks = readAllDiskUsages({ fallbackPath: this.homeDir });
+    const netSample = readNetworkTotals();
+    let network: NetworkMetricsInfo | null = null;
+    if (netSample) {
+      let rxBytesPerSec: number | null = null;
+      let txBytesPerSec: number | null = null;
+      if (this.prevNetwork) {
+        const elapsedSec = (nowMs - this.prevNetwork.atMs) / 1000;
+        if (elapsedSec > 0) {
+          const rxDelta = netSample.rxBytes - this.prevNetwork.sample.rxBytes;
+          const txDelta = netSample.txBytes - this.prevNetwork.sample.txBytes;
+          if (rxDelta >= 0) rxBytesPerSec = Math.round(rxDelta / elapsedSec);
+          if (txDelta >= 0) txBytesPerSec = Math.round(txDelta / elapsedSec);
+        }
+      }
+      this.prevNetwork = { sample: netSample, atMs: nowMs };
+      network = {
+        rxBytes: netSample.rxBytes,
+        txBytes: netSample.txBytes,
+        rxBytesPerSec,
+        txBytesPerSec,
+        interfaces: netSample.interfaces,
+      };
+    }
+
     const loadRaw = os.loadavg();
     const host: HostMetricsSnapshot = {
       timestamp,
       cpuPercent,
+      cpuCores: Math.max(1, os.cpus().length),
+      cpuTempCelsius,
       memoryTotalBytes: mem.totalBytes,
       memoryUsedBytes: mem.usedBytes,
       memoryAvailableBytes: mem.availableBytes,
       memoryUsedPercent: mem.usedPercent,
+      swap,
       loadAverage: [
         Math.round((loadRaw[0] ?? 0) * 100) / 100,
         Math.round((loadRaw[1] ?? 0) * 100) / 100,
@@ -159,6 +232,9 @@ export class MetricsCollector {
       uptimeSeconds: Math.floor(os.uptime()),
       processCount: countUserProcesses(),
       disk,
+      disks,
+      network,
+      gpus: this.latestGpus,
       platformMemoryRssBytes: process.memoryUsage().rss,
     };
     pushBounded(this.hostHistory, host, this.historySize);

@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,13 @@ export interface HostMemoryInfo {
   usedPercent: number;
 }
 
+export interface HostSwapInfo {
+  totalBytes: number;
+  freeBytes: number;
+  usedBytes: number;
+  usedPercent: number;
+}
+
 export interface DiskUsageInfo {
   path: string;
   totalBytes: number;
@@ -22,6 +30,46 @@ export interface DiskUsageInfo {
   availableBytes: number;
   usedBytes: number;
   usedPercent: number;
+}
+
+export interface MountDiskUsageInfo extends DiskUsageInfo {
+  device: string;
+  mountPoint: string;
+  fsType: string;
+}
+
+export interface NetworkInterfaceTotals {
+  name: string;
+  rxBytes: number;
+  txBytes: number;
+}
+
+export interface NetworkTotals {
+  rxBytes: number;
+  txBytes: number;
+  interfaces: NetworkInterfaceTotals[];
+}
+
+export interface NetworkMetricsInfo {
+  rxBytes: number;
+  txBytes: number;
+  rxBytesPerSec: number | null;
+  txBytesPerSec: number | null;
+  interfaces: NetworkInterfaceTotals[];
+}
+
+export interface GpuMetricsInfo {
+  index: number;
+  name: string;
+  utilizationPercent: number | null;
+  memoryUtilizationPercent: number | null;
+  memoryUsedBytes: number | null;
+  memoryTotalBytes: number | null;
+  memoryUsedPercent: number | null;
+  temperatureCelsius: number | null;
+  powerDrawWatts: number | null;
+  powerLimitWatts: number | null;
+  fanSpeedPercent: number | null;
 }
 
 export interface ProcessMetricsSample {
@@ -88,6 +136,349 @@ export function readHostMemoryInfo(procMeminfoPath = '/proc/meminfo'): HostMemor
   const usedBytes = Math.max(0, totalBytes - availableBytes);
   const usedPercent = totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 1000) / 10 : 0;
   return { totalBytes, availableBytes, usedBytes, usedPercent };
+}
+
+export function readHostSwapInfo(procMeminfoPath = '/proc/meminfo'): HostSwapInfo | null {
+  try {
+    const content = fs.readFileSync(procMeminfoPath, 'utf8');
+    const totalMatch = /^SwapTotal:\s+(\d+)\s+kB/m.exec(content);
+    const freeMatch = /^SwapFree:\s+(\d+)\s+kB/m.exec(content);
+    if (!totalMatch?.[1] || !freeMatch?.[1]) return null;
+    const totalBytes = Number.parseInt(totalMatch[1], 10) * 1024;
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+    const freeBytes = Math.min(totalBytes, Number.parseInt(freeMatch[1], 10) * 1024);
+    const usedBytes = Math.max(0, totalBytes - freeBytes);
+    const usedPercent = Math.round((usedBytes / totalBytes) * 1000) / 10;
+    return { totalBytes, freeBytes, usedBytes, usedPercent };
+  } catch {
+    return null;
+  }
+}
+
+const PREFERRED_HWMON_NAMES = new Set([
+  'coretemp',
+  'k10temp',
+  'zenpower',
+  'cpu_thermal',
+  'k8temp',
+  'acpitz',
+]);
+
+const PREFERRED_THERMAL_TYPES = new Set([
+  'x86_pkg_temp',
+  'tctl',
+  'tdie',
+  'cpu-thermal',
+  'soc_thermal',
+  'acpitz',
+]);
+
+function parseTempMillicelsius(raw: string): number | null {
+  const value = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(value)) return null;
+  const celsius = value / 1000;
+  if (celsius <= 0 || celsius >= 150) return null;
+  return Math.round(celsius * 10) / 10;
+}
+
+export function readCpuTemperatureCelsius(options?: {
+  hwmonDir?: string;
+  thermalDir?: string;
+}): number | null {
+  const hwmonDir = options?.hwmonDir ?? '/sys/class/hwmon';
+  const thermalDir = options?.thermalDir ?? '/sys/class/thermal';
+
+  // 1. Prefer /sys/class/hwmon CPU sensors (coretemp, k10temp, zenpower, etc.).
+  try {
+    const entries = fs.readdirSync(hwmonDir).sort();
+    let fallbackTemp: number | null = null;
+    for (const entry of entries) {
+      const base = path.join(hwmonDir, entry);
+      let sensorName = '';
+      try {
+        sensorName = fs.readFileSync(path.join(base, 'name'), 'utf8').trim().toLowerCase();
+      } catch {
+        continue;
+      }
+      let files: string[];
+      try {
+        files = fs.readdirSync(base).filter((f) => /^temp\d+_input$/.test(f)).sort();
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        try {
+          const temp = parseTempMillicelsius(fs.readFileSync(path.join(base, file), 'utf8'));
+          if (temp === null) continue;
+          if (PREFERRED_HWMON_NAMES.has(sensorName)) {
+            return temp;
+          }
+          if (fallbackTemp === null) {
+            fallbackTemp = temp;
+          }
+        } catch {
+          // Skip unreadable sensor entry.
+        }
+      }
+    }
+    if (fallbackTemp !== null) return fallbackTemp;
+  } catch {
+    // Fall through to thermal_zone.
+  }
+
+  // 2. Fallback to /sys/class/thermal/thermal_zone*.
+  try {
+    const zones = fs
+      .readdirSync(thermalDir)
+      .filter((name) => name.startsWith('thermal_zone'))
+      .sort();
+    let fallbackTemp: number | null = null;
+    for (const zone of zones) {
+      const base = path.join(thermalDir, zone);
+      try {
+        const temp = parseTempMillicelsius(fs.readFileSync(path.join(base, 'temp'), 'utf8'));
+        if (temp === null) continue;
+        let zoneType = '';
+        try {
+          zoneType = fs.readFileSync(path.join(base, 'type'), 'utf8').trim().toLowerCase();
+        } catch {
+          zoneType = '';
+        }
+        if (PREFERRED_THERMAL_TYPES.has(zoneType) || zoneType.includes('cpu') || zoneType.includes('pkg')) {
+          return temp;
+        }
+        if (fallbackTemp === null) fallbackTemp = temp;
+      } catch {
+        // Skip unreadable zone.
+      }
+    }
+    return fallbackTemp;
+  } catch {
+    return null;
+  }
+}
+
+const IGNORED_FS_TYPES = new Set([
+  'autofs',
+  'binfmt_misc',
+  'bpf',
+  'cgroup',
+  'cgroup2',
+  'configfs',
+  'debugfs',
+  'devpts',
+  'devtmpfs',
+  'efivarfs',
+  'fuse.gvfsd-fuse',
+  'fuse.lxcfs',
+  'fuse.portal',
+  'fusectl',
+  'hugetlbfs',
+  'mqueue',
+  'nsfs',
+  'overlay',
+  'proc',
+  'pstore',
+  'ramfs',
+  'rpc_pipefs',
+  'securityfs',
+  'selinuxfs',
+  'squashfs',
+  'sysfs',
+  'tmpfs',
+  'tracefs',
+]);
+
+function unescapeMountPath(raw: string): string {
+  return raw
+    .replace(/\\040/g, ' ')
+    .replace(/\\011/g, '\t')
+    .replace(/\\012/g, '\n')
+    .replace(/\\134/g, '\\');
+}
+
+export function parseProcMounts(content: string): Array<{ device: string; mountPoint: string; fsType: string }> {
+  const results: Array<{ device: string; mountPoint: string; fsType: string }> = [];
+  for (const line of content.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    const device = parts[0];
+    const mountRaw = parts[1];
+    const fsType = parts[2];
+    if (!device || !mountRaw || !fsType) continue;
+    if (IGNORED_FS_TYPES.has(fsType)) continue;
+    if (device.startsWith('/dev/loop')) continue;
+    const mountPoint = unescapeMountPath(mountRaw);
+    if (
+      mountPoint.startsWith('/snap/') ||
+      mountPoint === '/boot/efi' ||
+      mountPoint.includes('/docker/overlay') ||
+      mountPoint.includes('/containerd/')
+    ) {
+      continue;
+    }
+    // Keep real block devices and network data mounts (nfs/cifs/gluster/lustre/ceph/fuse).
+    const isRealDevice = device.startsWith('/') || fsType.startsWith('nfs') || fsType === 'cifs' || fsType === 'ceph';
+    if (!isRealDevice) continue;
+    results.push({ device, mountPoint, fsType });
+  }
+  return results;
+}
+
+export function readAllDiskUsages(options?: {
+  procMountsPath?: string;
+  fallbackPath?: string;
+  statfs?: (mountPoint: string) => DiskUsageInfo | null;
+}): MountDiskUsageInfo[] {
+  const procMountsPath = options?.procMountsPath ?? '/proc/mounts';
+  const statfs = options?.statfs ?? readDiskUsage;
+  const byDevice = new Map<string, MountDiskUsageInfo>();
+
+  try {
+    const content = fs.readFileSync(procMountsPath, 'utf8');
+    const candidates = parseProcMounts(content);
+    for (const candidate of candidates) {
+      const existing = byDevice.get(candidate.device);
+      // Prefer `/` or the shortest mount path when a device is bind-mounted multiple times.
+      if (existing) {
+        if (existing.mountPoint === '/') continue;
+        if (candidate.mountPoint !== '/' && candidate.mountPoint.length >= existing.mountPoint.length) {
+          continue;
+        }
+      }
+      const usage = statfs(candidate.mountPoint);
+      if (!usage || usage.totalBytes <= 0) continue;
+      byDevice.set(candidate.device, {
+        ...usage,
+        device: candidate.device,
+        mountPoint: candidate.mountPoint,
+        fsType: candidate.fsType,
+      });
+    }
+  } catch {
+    // Fall through to fallback path if /proc/mounts is unavailable.
+  }
+
+  if (byDevice.size === 0 && options?.fallbackPath) {
+    const usage = statfs(options.fallbackPath);
+    if (usage && usage.totalBytes > 0) {
+      byDevice.set(options.fallbackPath, {
+        ...usage,
+        device: 'unknown',
+        mountPoint: options.fallbackPath,
+        fsType: 'unknown',
+      });
+    }
+  }
+
+  return Array.from(byDevice.values()).sort((a, b) => {
+    if (a.mountPoint === '/') return -1;
+    if (b.mountPoint === '/') return 1;
+    if (b.totalBytes !== a.totalBytes) return b.totalBytes - a.totalBytes;
+    return a.mountPoint.localeCompare(b.mountPoint);
+  });
+}
+
+export function readNetworkTotals(procNetDevPath = '/proc/net/dev'): NetworkTotals | null {
+  try {
+    const content = fs.readFileSync(procNetDevPath, 'utf8');
+    const lines = content.split('\n').slice(2);
+    let rxBytes = 0;
+    let txBytes = 0;
+    const interfaces: NetworkInterfaceTotals[] = [];
+
+    for (const line of lines) {
+      const colonIdx = line.indexOf(':');
+      if (colonIdx <= 0) continue;
+      const name = line.slice(0, colonIdx).trim();
+      if (!name || name === 'lo') continue;
+      const fields = line.slice(colonIdx + 1).trim().split(/\s+/);
+      const rx = Number.parseInt(fields[0] ?? '', 10);
+      const tx = Number.parseInt(fields[8] ?? '', 10);
+      if (!Number.isFinite(rx) || !Number.isFinite(tx)) continue;
+      rxBytes += rx;
+      txBytes += tx;
+      interfaces.push({ name, rxBytes: rx, txBytes: tx });
+    }
+
+    return { rxBytes, txBytes, interfaces };
+  } catch {
+    return null;
+  }
+}
+
+function parseOptionalMetricNumber(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('[') || trimmed.toLowerCase() === 'n/a') return null;
+  const parsed = Number.parseFloat(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.round(parsed * 10) / 10;
+}
+
+export function parseNvidiaSmiCsv(stdout: string): GpuMetricsInfo[] {
+  const gpus: GpuMetricsInfo[] = [];
+  for (const line of stdout.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split(',').map((c) => c.trim());
+    if (cols.length < 7) continue;
+    const index = Number.parseInt(cols[0] ?? '', 10);
+    if (!Number.isInteger(index) || index < 0) continue;
+    const name = cols[1] || `GPU ${index}`;
+    const utilizationPercent = parseOptionalMetricNumber(cols[2]);
+    const memoryUtilizationPercent = parseOptionalMetricNumber(cols[3]);
+    const memUsedMiB = parseOptionalMetricNumber(cols[4]);
+    const memTotalMiB = parseOptionalMetricNumber(cols[5]);
+    const temperatureCelsius = parseOptionalMetricNumber(cols[6]);
+    const powerDrawWatts = parseOptionalMetricNumber(cols[7]);
+    const powerLimitWatts = parseOptionalMetricNumber(cols[8]);
+    const fanSpeedPercent = parseOptionalMetricNumber(cols[9]);
+
+    const memoryUsedBytes = memUsedMiB !== null ? Math.round(memUsedMiB * 1024 * 1024) : null;
+    const memoryTotalBytes = memTotalMiB !== null ? Math.round(memTotalMiB * 1024 * 1024) : null;
+    const memoryUsedPercent =
+      memoryUsedBytes !== null && memoryTotalBytes !== null && memoryTotalBytes > 0
+        ? Math.round((memoryUsedBytes / memoryTotalBytes) * 1000) / 10
+        : null;
+
+    gpus.push({
+      index,
+      name,
+      utilizationPercent,
+      memoryUtilizationPercent,
+      memoryUsedBytes,
+      memoryTotalBytes,
+      memoryUsedPercent,
+      temperatureCelsius,
+      powerDrawWatts,
+      powerLimitWatts,
+      fanSpeedPercent,
+    });
+  }
+  return gpus;
+}
+
+export function readNvidiaGpuMetrics(timeoutMs = 2_500): Promise<{ available: boolean; gpus: GpuMetricsInfo[] }> {
+  return new Promise((resolve) => {
+    execFile(
+      'nvidia-smi',
+      [
+        '--query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed',
+        '--format=csv,noheader,nounits',
+      ],
+      { timeout: timeoutMs, maxBuffer: 512 * 1024, shell: false },
+      (err, stdout) => {
+        if (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          resolve({ available: code !== 'ENOENT', gpus: [] });
+          return;
+        }
+        resolve({ available: true, gpus: parseNvidiaSmiCsv(String(stdout ?? '')) });
+      },
+    );
+  });
 }
 
 export function readDiskUsage(targetPath: string): DiskUsageInfo | null {

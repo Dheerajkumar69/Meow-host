@@ -801,13 +801,61 @@ export interface ResourceLimitsDisclosure {
   activeProtections: string[];
 }
 
+export interface HostSwapInfo {
+  totalBytes: number;
+  freeBytes: number;
+  usedBytes: number;
+  usedPercent: number;
+}
+
+export interface MountDiskUsage {
+  path: string;
+  device: string;
+  mountPoint: string;
+  fsType: string;
+  totalBytes: number;
+  freeBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  usedPercent: number;
+}
+
+export interface HostNetworkMetrics {
+  rxBytes: number;
+  txBytes: number;
+  rxBytesPerSec: number | null;
+  txBytesPerSec: number | null;
+  interfaces: Array<{
+    name: string;
+    rxBytes: number;
+    txBytes: number;
+  }>;
+}
+
+export interface HostGpuMetrics {
+  index: number;
+  name: string;
+  utilizationPercent: number | null;
+  memoryUtilizationPercent: number | null;
+  memoryUsedBytes: number | null;
+  memoryTotalBytes: number | null;
+  memoryUsedPercent: number | null;
+  temperatureCelsius: number | null;
+  powerDrawWatts: number | null;
+  powerLimitWatts: number | null;
+  fanSpeedPercent: number | null;
+}
+
 export interface HostMetricsSnapshot {
   timestamp: string;
   cpuPercent: number | null;
+  cpuCores: number;
+  cpuTempCelsius: number | null;
   memoryTotalBytes: number;
   memoryUsedBytes: number;
   memoryAvailableBytes: number;
   memoryUsedPercent: number;
+  swap: HostSwapInfo | null;
   loadAverage: [number, number, number];
   uptimeSeconds: number;
   processCount: number;
@@ -819,6 +867,9 @@ export interface HostMetricsSnapshot {
     usedBytes: number;
     usedPercent: number;
   } | null;
+  disks: MountDiskUsage[];
+  network: HostNetworkMetrics | null;
+  gpus: HostGpuMetrics[];
   platformMemoryRssBytes: number;
 }
 

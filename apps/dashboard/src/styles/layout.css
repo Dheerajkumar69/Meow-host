@@ -189,6 +189,71 @@
 }
 
 .vital-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink-muted);
+  min-width: 0;
+}
+
+.vital-temp {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-subtle);
+  flex-shrink: 0;
+}
+
+.vital-temp.is-warn {
+  color: var(--warn);
+}
+
+.vital-temp.is-danger {
+  color: var(--danger);
+}
+
+.vital-sub {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-subtle);
+  text-align: right;
+  line-height: 1.1;
+}
+
+.sidebar-vitals-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border);
+}
+
+.sidebar-vitals-sublabel {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-subtle);
+  letter-spacing: 0.02em;
+}
+
+.sidebar-vitals-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 118px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.sidebar-vitals-net {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 5px;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
   color: var(--ink-muted);
 }
 

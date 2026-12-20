@@ -13,8 +13,14 @@ import { NotificationDispatcher } from '../notifications.js';
 import {
   computeCpuPercent,
   measureDirectorySize,
+  parseNvidiaSmiCsv,
+  parseProcMounts,
   parseProcessStatForMetrics,
+  readAllDiskUsages,
+  readCpuTemperatureCelsius,
   readDiskUsage,
+  readHostSwapInfo,
+  readNetworkTotals,
   readProcessMetrics,
 } from '../proc-metrics.js';
 
@@ -79,9 +85,87 @@ describe('@meowdeploy/monitoring — /proc & directory metrics', () => {
       assert.equal(host.history.length, 10);
       assert.equal(host.limits.hardLimitsAvailable, false);
       assert.equal(host.limits.cgroupEnforcement, 'UNSUPPORTED');
+      assert.ok(host.latest.cpuCores >= 1);
+      assert.ok(Array.isArray(host.latest.disks));
+      assert.ok(Array.isArray(host.latest.gpus));
     } finally {
       dbContext.close();
     }
+  });
+
+  it('parses swap, CPU temperature, mounts, network totals, and nvidia-smi CSV safely', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-vitals-'));
+    dirs.push(tmp);
+
+    const meminfoPath = path.join(tmp, 'meminfo');
+    fs.writeFileSync(meminfoPath, 'MemTotal: 16384 kB\nSwapTotal: 8192 kB\nSwapFree: 2048 kB\n');
+    const swap = readHostSwapInfo(meminfoPath);
+    assert.ok(swap);
+    assert.equal(swap.usedPercent, 75);
+
+    const hwmonDir = path.join(tmp, 'hwmon');
+    fs.mkdirSync(path.join(hwmonDir, 'hwmon0'), { recursive: true });
+    fs.writeFileSync(path.join(hwmonDir, 'hwmon0', 'name'), 'nvme\n');
+    fs.writeFileSync(path.join(hwmonDir, 'hwmon0', 'temp1_input'), '42000\n');
+    fs.mkdirSync(path.join(hwmonDir, 'hwmon1'), { recursive: true });
+    fs.writeFileSync(path.join(hwmonDir, 'hwmon1', 'name'), 'coretemp\n');
+    fs.writeFileSync(path.join(hwmonDir, 'hwmon1', 'temp1_input'), '61500\n');
+    assert.equal(readCpuTemperatureCelsius({ hwmonDir, thermalDir: path.join(tmp, 'missing') }), 61.5);
+
+    const mountsRaw = [
+      'proc /proc proc rw 0 0',
+      'tmpfs /run tmpfs rw 0 0',
+      '/dev/loop0 /snap/core20/1 squashfs ro 0 0',
+      '/dev/nvme0n1p2 / ext4 rw 0 0',
+      '/dev/nvme0n1p2 /var/lib/bind ext4 rw 0 0',
+      '/dev/sda1 /data/aicoe_gpu ext4 rw 0 0',
+    ].join('\n');
+    const parsedMounts = parseProcMounts(mountsRaw);
+    assert.equal(parsedMounts.length, 3);
+
+    const mountsFile = path.join(tmp, 'mounts');
+    fs.writeFileSync(mountsFile, mountsRaw);
+    const disks = readAllDiskUsages({
+      procMountsPath: mountsFile,
+      statfs: (mp) => ({
+        path: mp,
+        totalBytes: mp === '/' ? 100 : 500,
+        freeBytes: 50,
+        availableBytes: 40,
+        usedBytes: mp === '/' ? 50 : 450,
+        usedPercent: mp === '/' ? 50 : 90,
+      }),
+    });
+    assert.equal(disks.length, 2);
+    assert.equal(disks[0]?.mountPoint, '/');
+    assert.equal(disks[1]?.mountPoint, '/data/aicoe_gpu');
+
+    const netFile = path.join(tmp, 'netdev');
+    fs.writeFileSync(
+      netFile,
+      [
+        'Inter-| Receive | Transmit',
+        ' face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed',
+        '    lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0',
+        '  eth0: 2500 20 0 0 0 0 0 0 1200 15 0 0 0 0 0 0',
+      ].join('\n'),
+    );
+    const net = readNetworkTotals(netFile);
+    assert.ok(net);
+    assert.equal(net.rxBytes, 2500);
+    assert.equal(net.txBytes, 1200);
+    assert.equal(net.interfaces.length, 1);
+
+    const gpus = parseNvidiaSmiCsv(
+      '0, NVIDIA A100-SXM4-40GB, 76, 48, 20480, 40960, 64, 215.5, 400.0, [N/A]\n',
+    );
+    assert.equal(gpus.length, 1);
+    assert.equal(gpus[0]?.name, 'NVIDIA A100-SXM4-40GB');
+    assert.equal(gpus[0]?.utilizationPercent, 76);
+    assert.equal(gpus[0]?.memoryUsedPercent, 50);
+    assert.equal(gpus[0]?.temperatureCelsius, 64);
+    assert.equal(gpus[0]?.powerDrawWatts, 215.5);
+    assert.equal(gpus[0]?.fanSpeedPercent, null);
   });
 });
 
