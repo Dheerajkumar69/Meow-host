@@ -13,6 +13,7 @@
     { "path": "../process-manager" },
     { "path": "../git-provider" },
     { "path": "../runtime-manager" },
-    { "path": "../build-engine" }
+    { "path": "../build-engine" },
+    { "path": "../domain-manager" }
   ]
 }

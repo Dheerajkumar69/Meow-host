@@ -7,8 +7,13 @@
   "include": ["src/**/*.ts"],
   "references": [
     { "path": "../../packages/shared" },
+    { "path": "../../packages/logging" },
     { "path": "../../packages/security" },
     { "path": "../../packages/database" },
-    { "path": "../../packages/backup" }
+    { "path": "../../packages/ingress-manager" },
+    { "path": "../../packages/domain-manager" },
+    { "path": "../../packages/certificate-manager" },
+    { "path": "../../packages/backup" },
+    { "path": "../server" }
   ]
 }
