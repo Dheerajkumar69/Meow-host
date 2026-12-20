@@ -22,6 +22,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useWs } from '../context/WsContext';
+import { SidebarVitals } from './SidebarVitals';
 
 const WS_LABELS: Record<string, string> = {
   connected: 'Live',
@@ -158,8 +159,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         </nav>
 
         <div className="sidebar-footer">
-          <span>No-sudo, user-space runtime</span>
-          <span>Backups, installer &amp; security QA arrive in Part 13.</span>
+          {can('apps:read') && <SidebarVitals onNavigate={closeDrawer} />}
+          <span className="sidebar-footer-note">No-sudo, user-space runtime</span>
         </div>
       </aside>
 
